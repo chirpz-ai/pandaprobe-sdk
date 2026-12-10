@@ -124,6 +124,7 @@ function finishSpanFromChatResponse(span: SpanContext | null, response: Any): vo
 
 function reduceOpenAIStream(span: SpanContext, chunks: Any[]): void {
   const contentParts: string[] = [];
+  const refusalParts: string[] = [];
   let model: string | undefined;
   let usage: Record<string, number> | undefined;
 
@@ -135,6 +136,9 @@ function reduceOpenAIStream(span: SpanContext, chunks: Any[]): void {
     if (delta?.content) {
       contentParts.push(delta.content);
     }
+    if (typeof delta?.refusal === "string" && delta.refusal) {
+      refusalParts.push(delta.refusal);
+    }
     if (chunk?.usage) {
       usage = {
         prompt_tokens: chunk.usage.prompt_tokens ?? 0,
@@ -145,8 +149,11 @@ function reduceOpenAIStream(span: SpanContext, chunks: Any[]): void {
   }
 
   try {
-    if (contentParts.length > 0) {
-      span.setOutput({ messages: [{ role: "assistant", content: contentParts.join("") }] });
+    if (contentParts.length > 0 || refusalParts.length > 0) {
+      const message = { role: "assistant", content: contentParts.length > 0 ? contentParts.join("") : null };
+      span.setOutput({
+        messages: [refusalParts.length > 0 ? { ...message, refusal: refusalParts.join("") } : message],
+      });
     }
     if (model) {
       span.setModel(model);

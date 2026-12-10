@@ -1,6 +1,7 @@
 /** OpenAI Agents SDK normalization and extraction utilities (ports openai_agents/utils.py). */
 
 import { SpanKind } from "../../schemas.js";
+import { normalizeTextBlocks } from "../../validation.js";
 import { SAFE_MODEL_PARAM_KEYS, configToDict, safeSerialize } from "../base.js";
 
 type Any = any;
@@ -9,29 +10,27 @@ type Any = any;
 // Content helpers
 // ---------------------------------------------------------------------------
 
-/** Collapse single-element text content lists to plain strings. */
+/** Collapse text-only content and retain canonical blocks for mixed content. */
 export function collapseContent(content: Any): Any {
   if (!Array.isArray(content) || content.length === 0) {
     return content;
   }
+  const blocks = normalizeTextBlocks(content);
   const parts: string[] = [];
-  for (const item of content) {
-    if (item && typeof item === "object") {
-      const t = item.type ?? "";
-      if (t === "input_text" || t === "output_text" || t === "text") {
-        const text = item.text;
-        if (text != null) {
-          parts.push(String(text));
-          continue;
-        }
-      }
+  for (const item of blocks) {
+    if (
+      !item ||
+      typeof item !== "object" ||
+      !("type" in item) ||
+      item.type !== "text" ||
+      !("text" in item) ||
+      item.text == null
+    ) {
+      return blocks;
     }
-    return content;
+    parts.push(String(item.text));
   }
-  if (parts.length === 0) {
-    return content;
-  }
-  return parts.length > 1 ? parts.join(" ") : parts[0];
+  return parts.join(" ");
 }
 
 /** Retrieve a value from a dict/object (plain-object access). */
@@ -199,6 +198,9 @@ function normalizeGenerationMessage(msg: Any): Record<string, Any> {
     }
     if ("name" in msg) {
       result.name = msg.name;
+    }
+    if (typeof msg.refusal === "string") {
+      result.refusal = msg.refusal;
     }
     return result;
   }

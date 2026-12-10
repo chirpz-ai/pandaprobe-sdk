@@ -171,6 +171,7 @@ class _OpenAIAsyncStream(AsyncStreamReducer):
 def _reduce_openai_stream(span_ctx: Any, chunks: list[Any]) -> None:
     """Reduce OpenAI streaming chunks into final span data."""
     content_parts: list[str] = []
+    refusal_parts: list[str] = []
     model: str | None = None
     usage: dict[str, int] | None = None
 
@@ -181,6 +182,8 @@ def _reduce_openai_stream(span_ctx: Any, chunks: list[Any]) -> None:
             delta = getattr(chunk.choices[0], "delta", None)
             if delta and hasattr(delta, "content") and delta.content:
                 content_parts.append(delta.content)
+            if isinstance(refusal := getattr(delta, "refusal", None), str) and refusal:
+                refusal_parts.append(refusal)
         if hasattr(chunk, "usage") and chunk.usage:
             u = chunk.usage
             usage = {
@@ -190,8 +193,11 @@ def _reduce_openai_stream(span_ctx: Any, chunks: list[Any]) -> None:
             }
 
     try:
-        if content_parts:
-            span_ctx.set_output({"messages": [{"role": "assistant", "content": "".join(content_parts)}]})
+        if content_parts or refusal_parts:
+            message = {"role": "assistant", "content": "".join(content_parts) if content_parts else None}
+            if refusal_parts:
+                message["refusal"] = "".join(refusal_parts)
+            span_ctx.set_output({"messages": [message]})
         if model:
             span_ctx.set_model(model)
         if usage:
