@@ -33,11 +33,24 @@ export function extractResponsesParams(kwargs: Record<string, unknown>): Record<
   return out;
 }
 
-/** Serialize a Responses item, giving message text a typed content array. */
-export function normalizeResponsesMessage(message: unknown, textType: "input_text" | "output_text"): unknown {
+/** Record visible Responses text with the same tag as other trace messages. */
+export function normalizeResponsesMessage(message: unknown): unknown {
   const item = safeSerialize(message);
-  if (item && typeof item === "object" && "role" in item && "content" in item && typeof item.content === "string") {
-    return { ...item, content: [{ type: textType, text: item.content }] };
+  if (!item || typeof item !== "object" || !("role" in item) || !("content" in item)) {
+    return item;
+  }
+  if (typeof item.content === "string") {
+    return { ...item, content: [{ type: "text", text: item.content }] };
+  }
+  if (Array.isArray(item.content)) {
+    return {
+      ...item,
+      content: item.content.map((part) =>
+        part && typeof part === "object" && (part.type === "input_text" || part.type === "output_text")
+          ? { ...part, type: "text" }
+          : part,
+      ),
+    };
   }
   return item;
 }
@@ -57,7 +70,7 @@ export function normalizeResponsesInput(kwargs: Record<string, unknown>): { mess
       messages.push(typeof item === "string" ? { role: "user", content: item } : item);
     }
   }
-  return { messages: messages.map((item) => normalizeResponsesMessage(item, "input_text")) };
+  return { messages: messages.map(normalizeResponsesMessage) };
 }
 
 /**
