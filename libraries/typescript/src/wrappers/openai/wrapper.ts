@@ -195,7 +195,7 @@ function finishFromResponse(span: SpanContext | null, response: Any): void {
   try {
     const messageItems = outputItems
       .filter((item) => getField(item, "type") === "message")
-      .map((item) => normalizeResponsesMessage(item, "output_text"));
+      .map(normalizeResponsesMessage);
     if (messageItems.length > 0) {
       span.setOutput({ messages: messageItems });
     }
