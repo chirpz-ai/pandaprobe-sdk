@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from pandaprobe.client import get_client
 from pandaprobe.schemas import SpanKind
@@ -92,19 +92,58 @@ def _flatten_system_blocks(system: Any) -> str | Any:
     return safe_serialize(system)
 
 
-def normalize_converse_input(cleaned_kwargs: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
-    """Convert Converse API ``system`` + ``messages`` into the universal schema.
+# Converse uses single-key blocks. Retain the AWS payload under that key.
+_CONVERSE_TYPES = {
+    "document": "input_file",
+    "toolUse": "function_call",
+    "toolResult": "function_call_output",
+    "reasoningContent": "reasoning",
+}
 
-    Hoists the top-level ``system`` argument (a list of blocks) to the front
-    of the messages list as a ``role="system"`` entry, normalises Converse
-    roles, and flattens text-only content blocks into a single string.
-    """
+
+def normalize_converse_content(content: Any, text_type: Literal["input_text", "output_text"]) -> Any:
+    """Tag Converse blocks with OpenAI-style types while preserving native fields."""
+    data = safe_serialize(content)
+    if isinstance(data, str):
+        return [{"type": text_type, "text": data}]
+    if not isinstance(data, list):
+        return data
+
+    parts = []
+    for block in data:
+        if not isinstance(block, dict) or len(block) != 1:
+            parts.append(block)
+            continue
+
+        key = next(iter(block))
+        if key == "text":
+            parts.append({"type": text_type, **block})
+        elif key == "image":
+            parts.append({"type": "input_image" if text_type == "input_text" else "image", **block})
+        elif key == "citationsContent":
+            cited = block[key]
+            generated = cited.get("content") if isinstance(cited, dict) else None
+            texts = (
+                [part["text"] for part in generated if isinstance(part, dict) and isinstance(part.get("text"), str)]
+                if isinstance(generated, list)
+                else []
+            )
+            if texts:
+                parts.append({"type": text_type, "text": "".join(texts), **block})
+            else:
+                parts.append({"type": key, **block})
+        else:
+            parts.append({"type": _CONVERSE_TYPES.get(key, key), **block})
+    return parts
+
+
+def normalize_converse_input(cleaned_kwargs: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Convert Converse messages and system blocks to tagged arrays."""
     messages: list[dict[str, Any]] = []
 
     system = cleaned_kwargs.get("system")
     if system is not None:
-        flattened = _flatten_system_blocks(system)
-        messages.append({"role": "system", "content": flattened})
+        messages.append({"role": "system", "content": normalize_converse_content(system, "input_text")})
 
     raw_messages = cleaned_kwargs.get("messages") or []
     if isinstance(raw_messages, list):
@@ -112,7 +151,7 @@ def normalize_converse_input(cleaned_kwargs: dict[str, Any]) -> dict[str, list[d
             if not isinstance(msg, dict):
                 continue
             role = _normalize_role(msg.get("role", "user"))
-            content = _flatten_content_blocks(msg.get("content"))
+            content = normalize_converse_content(msg.get("content"), "input_text")
             messages.append({"role": role, "content": content})
 
     return {"messages": messages}
