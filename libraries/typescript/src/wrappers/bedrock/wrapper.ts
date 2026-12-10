@@ -3,6 +3,7 @@
 import type { SpanContext } from "../../tracing/span.js";
 import { closeLlmSpan, errorLlmSpan, safeSerialize, setSpanUsage, wrapAsyncStream } from "../base.js";
 import {
+  assembleConverseStreamContent,
   decodeBody,
   enterBedrockSpan,
   mapConverseUsage,
@@ -107,7 +108,7 @@ function finishConverseSpan(span: SpanContext | null, response: Any, modelId?: s
       const serialized = safeSerialize(message);
       if (serialized && typeof serialized === "object") {
         span.setOutput({
-          messages: [{ ...serialized, content: normalizeConverseContent(message.content, "output_text") }],
+          messages: [{ ...serialized, content: normalizeConverseContent(message.content, "output") }],
         });
       }
       if (reasoningParts.length > 0) {
@@ -134,21 +135,13 @@ function wrapConverseStreamResponse(response: Any, span: SpanContext | null, mod
     return response;
   }
   const inner = response.stream as AsyncIterable<Any>;
-  const contentParts = new Map<number, Map<"text" | "reasoningContent", string[]>>();
+  const contentParts = new Map<number, Map<string, unknown[]>>();
   let usage: Record<string, number> | null = null;
 
   const reduce = (s: SpanContext): void => {
-    const content = Array.from(contentParts.entries())
-      .sort(([a], [b]) => a - b)
-      .flatMap(([, parts]) =>
-        Array.from(parts, ([key, chunks]) =>
-          key === "text"
-            ? { text: chunks.join("") }
-            : { reasoningContent: { reasoningText: { text: chunks.join("") } } },
-        ),
-      );
+    const content = assembleConverseStreamContent(contentParts);
     if (content.length > 0) {
-      s.setOutput({ messages: [{ role: "assistant", content: normalizeConverseContent(content, "output_text") }] });
+      s.setOutput({ messages: [{ role: "assistant", content: normalizeConverseContent(content, "output") }] });
     }
     const reasoning = converseReasoning(content);
     if (reasoning.length > 0) {
@@ -163,21 +156,29 @@ function wrapConverseStreamResponse(response: Any, span: SpanContext | null, mod
 
   async function* tap(): AsyncGenerator<Any> {
     for await (const event of inner) {
-      const block = event?.contentBlockDelta;
-      const delta = block?.delta;
-      if (delta) {
+      for (const [block, payload] of [
+        [event?.contentBlockStart, event?.contentBlockStart?.start],
+        [event?.contentBlockDelta, event?.contentBlockDelta?.delta],
+      ]) {
+        if (!payload || typeof payload !== "object") {
+          continue;
+        }
         const index = typeof block.contentBlockIndex === "number" ? block.contentBlockIndex : 0;
-        const parts = contentParts.get(index) ?? new Map<"text" | "reasoningContent", string[]>();
+        const parts = contentParts.get(index) ?? new Map<string, unknown[]>();
         contentParts.set(index, parts);
-        for (const [key, text] of [
-          ["text", delta.text],
-          ["reasoningContent", delta.reasoningContent?.text],
-        ] as const) {
-          if (typeof text === "string" && text) {
-            const chunks = parts.get(key) ?? [];
-            chunks.push(text);
-            parts.set(key, chunks);
+        for (const [key, value] of Object.entries(payload)) {
+          if (key === "text" && typeof value !== "string") {
+            continue;
           }
+          if (
+            ["reasoningContent", "toolUse", "image"].includes(key) &&
+            (!value || typeof value !== "object" || Array.isArray(value))
+          ) {
+            continue;
+          }
+          const chunks = parts.get(key) ?? [];
+          chunks.push(value);
+          parts.set(key, chunks);
         }
       }
       if (event?.metadata?.usage) {
