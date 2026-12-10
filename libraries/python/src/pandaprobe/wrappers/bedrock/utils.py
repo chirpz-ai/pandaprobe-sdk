@@ -161,6 +161,72 @@ def _assemble_image(chunks: list[Any]) -> dict[str, Any]:
     return image
 
 
+def _join_adjacent_text(parts: list[Any]) -> list[Any]:
+    result: list[Any] = []
+    text: list[str] = []
+    for part in parts:
+        if isinstance(part, dict) and len(part) == 1 and isinstance(value := part.get("text"), str):
+            text.append(value)
+            continue
+        if text:
+            result.append({"text": "".join(text)})
+            text.clear()
+        result.append(part)
+    if text:
+        result.append({"text": "".join(text)})
+    return result
+
+
+def _merge_citation_location(previous: dict[str, Any], delta: dict[str, Any]) -> dict[str, Any] | None:
+    if not previous or not delta:
+        return previous or delta
+    if previous.keys() != delta.keys():
+        return None
+    kind = next(iter(delta))  # AWS locations are a union.
+    current, fields = previous[kind], delta[kind]
+    if not isinstance(current, dict) or not isinstance(fields, dict):
+        return previous if previous == delta else None
+    if any(key in current and current[key] != value for key, value in fields.items()):
+        return None
+    return {kind: {**current, **fields}}
+
+
+def _assemble_citations(chunks: list[Any]) -> list[dict[str, Any]]:
+    """Merge a block's citation fragments until their source or location changes."""
+    citations: list[dict[str, Any]] = []
+    citation: dict[str, Any] = {}
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        fields = {key: value for key, value in chunk.items() if key != "sourceContent"}
+        previous_location, location = citation.get("location"), fields.get("location")
+        merged_location = (
+            _merge_citation_location(previous_location, location)
+            if isinstance(previous_location, dict) and isinstance(location, dict)
+            else location
+        )
+        location_changed = location is not None and merged_location is None
+        source_changed = any(
+            key in citation and key in fields and citation[key] != fields[key] for key in ("title", "source")
+        )
+        if location_changed or source_changed:
+            citations.append(citation)
+            citation = {}
+        elif merged_location is not None:
+            fields["location"] = merged_location
+        citation.update(fields)
+        source_content = chunk.get("sourceContent")
+        if isinstance(source_content, list):
+            citation.setdefault("sourceContent", []).extend(source_content)
+
+    if citation:
+        citations.append(citation)
+    for citation in citations:
+        if "sourceContent" in citation:
+            citation["sourceContent"] = _join_adjacent_text(citation["sourceContent"])
+    return citations
+
+
 def assemble_converse_stream_content(content_parts: dict[int, dict[str, list[Any]]]) -> list[dict[str, Any]]:
     """Reassemble AWS start and delta events into Converse message blocks."""
     content: list[dict[str, Any]] = []
@@ -170,7 +236,7 @@ def assemble_converse_stream_content(content_parts: dict[int, dict[str, list[Any
                 if "citation" not in parts:
                     content.append({"text": "".join(chunks)})
             elif key == "citation":
-                cited: dict[str, Any] = {"citations": chunks}
+                cited: dict[str, Any] = {"citations": _assemble_citations(chunks)}
                 if "text" in parts:
                     cited["content"] = [{"text": "".join(parts["text"])}]
                 content.append({"citationsContent": cited})
@@ -191,7 +257,7 @@ def assemble_converse_stream_content(content_parts: dict[int, dict[str, list[Any
                 result = {key: value for chunk in chunks if isinstance(chunk, dict) for key, value in chunk.items()}
                 results = [item for chunk in chunks if isinstance(chunk, list) for item in chunk]
                 if results:
-                    result["content"] = results
+                    result["content"] = _join_adjacent_text(results)
                 content.append({"toolResult": result})
             elif key == "image":
                 content.append({"image": _assemble_image(chunks)})
