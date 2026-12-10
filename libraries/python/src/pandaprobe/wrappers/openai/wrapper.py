@@ -512,9 +512,7 @@ def _finish_from_response(span_ctx: Any, response: Any) -> None:
 
     try:
         message_items = [
-            normalize_responses_message(item, "output_text")
-            for item in output_items
-            if _get_field(item, "type") == "message"
+            normalize_responses_message(item) for item in output_items if _get_field(item, "type") == "message"
         ]
         if message_items:
             span_ctx.set_output({"messages": message_items})
