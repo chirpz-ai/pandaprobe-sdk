@@ -8,7 +8,7 @@ from pandaprobe.client import get_client
 from pandaprobe.schemas import SpanKind
 from pandaprobe.tracing.context import get_current_trace
 from pandaprobe.tracing.session import get_current_session_id, get_current_user_id
-from pandaprobe.validation import extract_last_user_message
+from pandaprobe.validation import extract_last_user_message, normalize_text_blocks
 from pandaprobe.wrappers._base import safe_serialize
 
 
@@ -55,15 +55,7 @@ def normalize_responses_message(message: Any) -> Any:
     if isinstance(content, str):
         return {**item, "content": [{"type": "text", "text": content}]}
     if isinstance(content, list):
-        return {
-            **item,
-            "content": [
-                {**part, "type": "text"}
-                if isinstance(part, dict) and part.get("type") in ("input_text", "output_text")
-                else part
-                for part in content
-            ],
-        }
+        return {**item, "content": normalize_text_blocks(content)}
     return item
 
 
