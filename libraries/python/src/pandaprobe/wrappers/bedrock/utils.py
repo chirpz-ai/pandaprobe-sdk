@@ -101,11 +101,11 @@ _CONVERSE_TYPES = {
 }
 
 
-def normalize_converse_content(content: Any, text_type: Literal["input_text", "output_text"]) -> Any:
-    """Tag Converse blocks with OpenAI-style types while preserving native fields."""
+def normalize_converse_content(content: Any, direction: Literal["input", "output"]) -> Any:
+    """Tag Converse blocks for traces while preserving native fields."""
     data = safe_serialize(content)
     if isinstance(data, str):
-        return [{"type": text_type, "text": data}]
+        return [{"type": "text", "text": data}]
     if not isinstance(data, list):
         return data
 
@@ -117,9 +117,9 @@ def normalize_converse_content(content: Any, text_type: Literal["input_text", "o
 
         key = next(iter(block))
         if key == "text":
-            parts.append({"type": text_type, **block})
+            parts.append({"type": "text", **block})
         elif key == "image":
-            parts.append({"type": "input_image" if text_type == "input_text" else "image", **block})
+            parts.append({"type": "input_image" if direction == "input" else "image", **block})
         elif key == "citationsContent":
             cited = block[key]
             generated = cited.get("content") if isinstance(cited, dict) else None
@@ -129,12 +129,75 @@ def normalize_converse_content(content: Any, text_type: Literal["input_text", "o
                 else []
             )
             if texts:
-                parts.append({"type": text_type, "text": "".join(texts), **block})
+                parts.append({"type": "text", "text": "".join(texts), **block})
             else:
                 parts.append({"type": key, **block})
         else:
             parts.append({"type": _CONVERSE_TYPES.get(key, key), **block})
     return parts
+
+
+def _assemble_tool_use(chunks: list[Any]) -> dict[str, Any]:
+    tool_use = {key: value for chunk in chunks for key, value in chunk.items()}
+    arguments = [chunk["input"] for chunk in chunks if isinstance(chunk.get("input"), str)]
+    if arguments:
+        raw = "".join(arguments)
+        try:
+            tool_use["input"] = json.loads(raw)
+        except ValueError:
+            tool_use["input"] = raw
+    return tool_use
+
+
+def _assemble_image(chunks: list[Any]) -> dict[str, Any]:
+    image = {key: value for chunk in chunks for key, value in chunk.items()}
+    sources = [source for chunk in chunks if isinstance(source := chunk.get("source"), dict)]
+    if sources:
+        source = {key: value for item in sources for key, value in item.items()}
+        binary = [data for item in sources if isinstance(data := item.get("bytes"), bytes)]
+        if binary:
+            source["bytes"] = b"".join(binary)
+        image["source"] = source
+    return image
+
+
+def assemble_converse_stream_content(content_parts: dict[int, dict[str, list[Any]]]) -> list[dict[str, Any]]:
+    """Reassemble AWS start and delta events into Converse message blocks."""
+    content: list[dict[str, Any]] = []
+    for _, parts in sorted(content_parts.items()):
+        for key, chunks in parts.items():
+            if key == "text":
+                if "citation" not in parts:
+                    content.append({"text": "".join(chunks)})
+            elif key == "citation":
+                cited: dict[str, Any] = {"citations": chunks}
+                if "text" in parts:
+                    cited["content"] = [{"text": "".join(parts["text"])}]
+                content.append({"citationsContent": cited})
+            elif key == "reasoningContent":
+                reasoning = {
+                    field: "".join(values)
+                    for field in ("text", "signature")
+                    if (values := [chunk[field] for chunk in chunks if isinstance(chunk.get(field), str)])
+                }
+                if reasoning:
+                    content.append({"reasoningContent": {"reasoningText": reasoning}})
+                redacted = [data for chunk in chunks if isinstance(data := chunk.get("redactedContent"), bytes)]
+                if redacted:
+                    content.append({"reasoningContent": {"redactedContent": b"".join(redacted)}})
+            elif key == "toolUse":
+                content.append({"toolUse": _assemble_tool_use(chunks)})
+            elif key == "toolResult":
+                result = {key: value for chunk in chunks if isinstance(chunk, dict) for key, value in chunk.items()}
+                results = [item for chunk in chunks if isinstance(chunk, list) for item in chunk]
+                if results:
+                    result["content"] = results
+                content.append({"toolResult": result})
+            elif key == "image":
+                content.append({"image": _assemble_image(chunks)})
+            else:
+                content.extend({key: chunk} for chunk in chunks)
+    return content
 
 
 def normalize_converse_input(cleaned_kwargs: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -143,7 +206,7 @@ def normalize_converse_input(cleaned_kwargs: dict[str, Any]) -> dict[str, list[d
 
     system = cleaned_kwargs.get("system")
     if system is not None:
-        messages.append({"role": "system", "content": normalize_converse_content(system, "input_text")})
+        messages.append({"role": "system", "content": normalize_converse_content(system, "input")})
 
     raw_messages = cleaned_kwargs.get("messages") or []
     if isinstance(raw_messages, list):
@@ -151,7 +214,7 @@ def normalize_converse_input(cleaned_kwargs: dict[str, Any]) -> dict[str, list[d
             if not isinstance(msg, dict):
                 continue
             role = _normalize_role(msg.get("role", "user"))
-            content = normalize_converse_content(msg.get("content"), "input_text")
+            content = normalize_converse_content(msg.get("content"), "input")
             messages.append({"role": role, "content": content})
 
     return {"messages": messages}
