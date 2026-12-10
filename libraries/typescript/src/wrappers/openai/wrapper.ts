@@ -3,7 +3,7 @@
 import { SpanKind } from "../../schemas.js";
 import type { SpanContext } from "../../tracing/span.js";
 import { closeLlmSpan, enterLlmSpan, errorLlmSpan, safeSerialize, wrapAsyncStream } from "../base.js";
-import { enterResponsesSpan, stripUndefined } from "./utils.js";
+import { enterResponsesSpan, normalizeResponsesMessage, stripUndefined } from "./utils.js";
 
 type Any = any;
 
@@ -195,7 +195,7 @@ function finishFromResponse(span: SpanContext | null, response: Any): void {
   try {
     const messageItems = outputItems
       .filter((item) => getField(item, "type") === "message")
-      .map((item) => safeSerialize(item));
+      .map((item) => normalizeResponsesMessage(item, "output_text"));
     if (messageItems.length > 0) {
       span.setOutput({ messages: messageItems });
     }
