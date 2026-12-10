@@ -7,6 +7,7 @@ import logging
 from typing import Any
 
 from pandaprobe.integrations._base import SAFE_MODEL_PARAM_KEYS, config_to_dict
+from pandaprobe.validation import normalize_text_blocks
 
 logger = logging.getLogger("pandaprobe")
 
@@ -42,12 +43,16 @@ def _normalize_content_blocks(content: Any) -> Any:
        separately via ``extract_reasoning_from_generation``).
     2. If the remaining blocks are all text, collapses them to a plain string,
        discarding provider metadata (e.g. Gemini's ``extras.signature``).
-    3. Passes through string content and mixed-type lists unchanged.
+    3. Keeps mixed lists and uses the trace text tag for OpenAI Responses parts.
     """
     if not isinstance(content, list):
         return content
 
-    filtered = [block for block in content if not (isinstance(block, dict) and block.get("type") == "thinking")]
+    filtered = [
+        block
+        for block in normalize_text_blocks(content)
+        if not (isinstance(block, dict) and block.get("type") == "thinking")
+    ]
 
     if not filtered:
         return content
