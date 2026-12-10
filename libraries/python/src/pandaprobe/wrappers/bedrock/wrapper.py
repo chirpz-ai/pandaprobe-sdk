@@ -29,6 +29,7 @@ from pandaprobe.wrappers.bedrock.utils import (
     enter_bedrock_span,
     map_converse_usage,
     map_invoke_model_usage,
+    normalize_converse_content,
 )
 
 logger = logging.getLogger("pandaprobe")
@@ -163,13 +164,15 @@ def _finish_converse_span(span_ctx: Any, response: Any, model_id: str | None) ->
         output = response.get("output") if isinstance(response, dict) else None
         message = output.get("message") if isinstance(output, dict) else None
         if isinstance(message, dict):
-            text_parts, reasoning_parts = _split_converse_content(message.get("content"))
-            if text_parts:
-                span_ctx.set_output(
-                    {"messages": [{"role": "assistant", "content": "".join(text_parts)}]},
-                )
-            else:
-                span_ctx.set_output({"messages": [safe_serialize(message)]})
+            content = message.get("content")
+            reasoning_parts = _converse_reasoning(content)
+            span_ctx.set_output(
+                {
+                    "messages": [
+                        {**safe_serialize(message), "content": normalize_converse_content(content, "output_text")}
+                    ],
+                }
+            )
             if reasoning_parts:
                 span_ctx.set_metadata({"reasoning_summary": "\n\n".join(reasoning_parts)})
     except Exception as exc:
@@ -196,29 +199,17 @@ def _finish_converse_span(span_ctx: Any, response: Any, model_id: str | None) ->
         logger.debug("close_llm_span failed during Bedrock Converse blocking finalize", exc_info=True)
 
 
-def _split_converse_content(content: Any) -> tuple[list[str], list[str]]:
-    """Split Converse content blocks into (text, reasoning) lists."""
-    text_parts: list[str] = []
-    reasoning_parts: list[str] = []
-
+def _converse_reasoning(content: Any) -> list[str]:
+    """Read the reasoning text for the span's reasoning summary."""
     if not isinstance(content, list):
-        return text_parts, reasoning_parts
-
+        return []
+    reasoning_parts = []
     for block in content:
-        if not isinstance(block, dict):
-            continue
-        if "text" in block and isinstance(block["text"], str):
-            text_parts.append(block["text"])
-        elif "reasoningContent" in block:
-            rc = block["reasoningContent"]
-            if isinstance(rc, dict):
-                rt = rc.get("reasoningText")
-                if isinstance(rt, dict):
-                    text = rt.get("text")
-                    if isinstance(text, str) and text:
-                        reasoning_parts.append(text)
-
-    return text_parts, reasoning_parts
+        reasoning = block.get("reasoningContent") if isinstance(block, dict) else None
+        if isinstance(reasoning, dict) and isinstance(reasoning_text := reasoning.get("reasoningText"), dict):
+            if isinstance(text := reasoning_text.get("text"), str) and text:
+                reasoning_parts.append(text)
+    return reasoning_parts
 
 
 # ---------------------------------------------------------------------------
@@ -296,28 +287,29 @@ class _ConverseStreamMixin:
         self._span_ctx = span_ctx
         self._model_id = model_id
         self._first_text = True
-        self._text_parts: list[str] = []
-        self._reasoning_parts: list[str] = []
+        self._content_parts: dict[int, dict[str, list[str]]] = {}
         self._usage: dict[str, int] = {}
         self._finalized = False
 
     def _handle_event(self, event: Any) -> None:
         if not isinstance(event, dict):
             return
-        if "contentBlockDelta" in event:
-            delta = event["contentBlockDelta"].get("delta") if isinstance(event["contentBlockDelta"], dict) else None
+        if isinstance(block := event.get("contentBlockDelta"), dict):
+            delta = block.get("delta")
             if isinstance(delta, dict):
+                index = block.get("contentBlockIndex", 0)
+                parts = self._content_parts.setdefault(index if isinstance(index, int) else 0, {})
                 text = delta.get("text")
                 if isinstance(text, str) and text:
                     if self._first_text and self._span_ctx is not None:
                         self._span_ctx.set_completion_start_time(datetime.now(timezone.utc))
                         self._first_text = False
-                    self._text_parts.append(text)
+                    parts.setdefault("text", []).append(text)
                 rc = delta.get("reasoningContent")
                 if isinstance(rc, dict):
                     rtext = rc.get("text")
                     if isinstance(rtext, str) and rtext:
-                        self._reasoning_parts.append(rtext)
+                        parts.setdefault("reasoningContent", []).append(rtext)
         elif "metadata" in event:
             meta = event["metadata"]
             if isinstance(meta, dict):
@@ -348,14 +340,24 @@ class _ConverseStreamMixin:
                 logger.debug("error_llm_span failed during Bedrock Converse finalize", exc_info=True)
             return
         try:
-            if self._text_parts:
+            content = [
+                {"text": "".join(chunks)}
+                if key == "text"
+                else {"reasoningContent": {"reasoningText": {"text": "".join(chunks)}}}
+                for _, parts in sorted(self._content_parts.items())
+                for key, chunks in parts.items()
+            ]
+            if content:
                 span.set_output(
-                    {"messages": [{"role": "assistant", "content": "".join(self._text_parts)}]},
+                    {
+                        "messages": [
+                            {"role": "assistant", "content": normalize_converse_content(content, "output_text")}
+                        ]
+                    },
                 )
-            if self._reasoning_parts:
-                span.set_metadata(
-                    {"reasoning_summary": "\n\n".join(self._reasoning_parts)},
-                )
+            reasoning = _converse_reasoning(content)
+            if reasoning:
+                span.set_metadata({"reasoning_summary": "\n\n".join(reasoning)})
             if self._model_id:
                 span.set_model(self._model_id)
             if self._usage:
