@@ -1,6 +1,7 @@
 /** OpenAI-specific utilities for the wrapOpenAI instrumentation. */
 
 import type { SpanContext } from "../../tracing/span.js";
+import { normalizeTextBlocks } from "../../validation.js";
 import { openLlmSpan, safeSerialize } from "../base.js";
 
 /** Drop undefined values (JS SDK uses `undefined`, not NotGiven sentinels). */
@@ -43,14 +44,7 @@ export function normalizeResponsesMessage(message: unknown): unknown {
     return { ...item, content: [{ type: "text", text: item.content }] };
   }
   if (Array.isArray(item.content)) {
-    return {
-      ...item,
-      content: item.content.map((part) =>
-        part && typeof part === "object" && (part.type === "input_text" || part.type === "output_text")
-          ? { ...part, type: "text" }
-          : part,
-      ),
-    };
+    return { ...item, content: normalizeTextBlocks(item.content) };
   }
   return item;
 }
