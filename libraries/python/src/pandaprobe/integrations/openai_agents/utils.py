@@ -7,6 +7,7 @@ import logging
 from typing import Any
 
 from pandaprobe.integrations._base import SAFE_MODEL_PARAM_KEYS, config_to_dict, safe_serialize
+from pandaprobe.validation import normalize_text_blocks
 
 logger = logging.getLogger("pandaprobe")
 
@@ -17,30 +18,17 @@ logger = logging.getLogger("pandaprobe")
 
 
 def collapse_content(content: Any) -> Any:
-    """Collapse single-element text content lists to plain strings.
-
-    ``[{"type": "output_text", "text": "Hello"}]`` becomes ``"Hello"``.
-    Multi-element or mixed-type lists are returned as-is.
-    """
-    if not isinstance(content, list):
-        return content
-    if not content:
+    """Collapse text-only content and retain canonical blocks for mixed content."""
+    if not isinstance(content, list) or not content:
         return content
 
+    content = normalize_text_blocks(content)
     text_parts: list[str] = []
     for item in content:
-        if isinstance(item, dict):
-            item_type = item.get("type", "")
-            if item_type in ("output_text", "text"):
-                text = item.get("text")
-                if text is not None:
-                    text_parts.append(str(text))
-                    continue
-        return content
-
-    if not text_parts:
-        return content
-    return " ".join(text_parts) if len(text_parts) > 1 else text_parts[0]
+        if not isinstance(item, dict) or item.get("type") != "text" or item.get("text") is None:
+            return content
+        text_parts.append(str(item["text"]))
+    return " ".join(text_parts)
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
@@ -242,6 +230,8 @@ def _normalize_generation_message(msg: Any) -> dict[str, Any]:
             result["tool_calls"] = msg["tool_calls"]
         if "name" in msg:
             result["name"] = msg["name"]
+        if isinstance(msg.get("refusal"), str):
+            result["refusal"] = msg["refusal"]
         return result
 
     if hasattr(msg, "model_dump"):
