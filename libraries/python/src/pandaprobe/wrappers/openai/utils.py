@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any
 
 from pandaprobe.client import get_client
 from pandaprobe.schemas import SpanKind
@@ -46,11 +46,24 @@ def extract_responses_params(kwargs: dict[str, Any]) -> dict[str, Any]:
     return {k: safe_serialize(v) for k, v in kwargs.items() if k in SAFE_RESPONSES_PARAMS}
 
 
-def normalize_responses_message(message: Any, text_type: Literal["input_text", "output_text"]) -> Any:
-    """Serialize a Responses item, giving message text a typed content array."""
+def normalize_responses_message(message: Any) -> Any:
+    """Record visible Responses text with the same tag as other trace messages."""
     item = safe_serialize(message)
-    if isinstance(item, dict) and "role" in item and isinstance(item.get("content"), str):
-        return {**item, "content": [{"type": text_type, "text": item["content"]}]}
+    if not isinstance(item, dict) or "role" not in item:
+        return item
+    content = item.get("content")
+    if isinstance(content, str):
+        return {**item, "content": [{"type": "text", "text": content}]}
+    if isinstance(content, list):
+        return {
+            **item,
+            "content": [
+                {**part, "type": "text"}
+                if isinstance(part, dict) and part.get("type") in ("input_text", "output_text")
+                else part
+                for part in content
+            ],
+        }
     return item
 
 
@@ -67,7 +80,7 @@ def normalize_responses_input(cleaned_kwargs: dict[str, Any]) -> dict[str, list[
     elif isinstance(inp, list):
         for item in inp:
             messages.append({"role": "user", "content": item} if isinstance(item, str) else item)
-    return {"messages": [normalize_responses_message(item, "input_text") for item in messages]}
+    return {"messages": [normalize_responses_message(item) for item in messages]}
 
 
 def enter_responses_span(cleaned_kwargs: dict[str, Any], method_name: str = "openai-response"):
