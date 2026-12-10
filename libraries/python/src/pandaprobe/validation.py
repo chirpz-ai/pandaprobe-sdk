@@ -15,6 +15,16 @@ logger = logging.getLogger("pandaprobe")
 _SCHEMA_EXAMPLE = '{"messages": [{"role": "user", "content": "hello"}]}'
 
 
+def normalize_text_blocks(content: list[Any]) -> list[Any]:
+    """Normalize provider text tags to the trace text tag and preserve block metadata."""
+    return [
+        {**part, "type": "text"}
+        if isinstance(part, dict) and part.get("type") in ("input_text", "output_text")
+        else part
+        for part in content
+    ]
+
+
 def validate_messages_format(data: Any, label: str) -> None:
     """Validate that *data* follows the standard messages schema.
 
