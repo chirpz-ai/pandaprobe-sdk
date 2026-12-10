@@ -574,7 +574,19 @@ class TestConverseExtraEvents:
 
         image_bytes = b"\x89PNG"
         redacted_bytes = b"\x00\xff"
-        citation = {"title": "Source", "sourceContent": [{"text": "Evidence"}]}
+        citation = {
+            "title": "Source",
+            "source": "source-1",
+            "location": {"documentChar": {"documentIndex": 0, "start": 10, "end": 24}},
+            "sourceContent": [{"text": "Evidence here."}],
+        }
+        second_citation = {
+            "title": "Source",
+            "source": "source-1",
+            "location": {"documentChar": {"documentIndex": 0, "start": 30, "end": 36}},
+            "sourceContent": [{"text": "More."}],
+        }
+        third_citation = {"title": "Another source", "source": "source-2", "sourceContent": [{"text": "Other."}]}
         events = [
             {"messageStart": {"role": "assistant"}},
             delta(0, reasoningContent={"text": "Think"}),
@@ -583,14 +595,26 @@ class TestConverseExtraEvents:
             delta(1, reasoningContent={"redactedContent": redacted_bytes[:1]}),
             delta(1, reasoningContent={"redactedContent": redacted_bytes[1:]}),
             delta(2, text="The "),
-            delta(2, citation=citation),
+            delta(2, citation={"title": "Source", "location": {"documentChar": {"documentIndex": 0, "start": 10}}}),
+            delta(2, citation={"sourceContent": [{"text": "Evidence "}]}),
+            delta(
+                2,
+                citation={
+                    "source": "source-1",
+                    "location": {"documentChar": {"end": 24}},
+                    "sourceContent": [{"text": "here."}],
+                },
+            ),
+            delta(2, citation=second_citation),
+            delta(2, citation=third_citation),
             delta(2, text="answer."),
             start(3, toolUse={"toolUseId": "call-1", "name": "lookup"}),
             delta(3, toolUse={"input": '{"id":'}),
             delta(3, toolUse={"input": "7}"}),
             start(4, toolResult={"toolUseId": "call-1", "status": "error", "type": "server_tool_result"}),
-            delta(4, toolResult=[{"text": "Failed."}]),
-            delta(4, toolResult=[{"json": {"detail": "not found"}}]),
+            delta(4, toolResult=[{"text": "Fai"}, {"text": "led"}]),
+            delta(4, toolResult=[{"text": "."}, {"json": {"detail": "not found"}}, {"text": "Check"}]),
+            delta(4, toolResult=[{"text": " ID."}]),
             start(5, image={"format": "png"}),
             delta(5, image={"source": {"bytes": image_bytes[:2]}}),
             delta(5, image={"source": {"bytes": image_bytes[2:]}}),
@@ -618,7 +642,10 @@ class TestConverseExtraEvents:
             {
                 "type": "text",
                 "text": "The answer.",
-                "citationsContent": {"content": [{"text": "The answer."}], "citations": [citation]},
+                "citationsContent": {
+                    "content": [{"text": "The answer."}],
+                    "citations": [citation, second_citation, third_citation],
+                },
             },
             {"type": "function_call", "toolUse": {"toolUseId": "call-1", "name": "lookup", "input": {"id": 7}}},
             {
@@ -627,7 +654,7 @@ class TestConverseExtraEvents:
                     "toolUseId": "call-1",
                     "status": "error",
                     "type": "server_tool_result",
-                    "content": [{"text": "Failed."}, {"json": {"detail": "not found"}}],
+                    "content": [{"text": "Failed."}, {"json": {"detail": "not found"}}, {"text": "Check ID."}],
                 },
             },
             {"type": "image", "image": {"format": "png", "source": {"bytes": repr(image_bytes)}}},
