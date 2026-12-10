@@ -20,6 +20,15 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** Normalize provider text tags to the trace text tag and preserve block metadata. */
+export function normalizeTextBlocks(content: unknown[]): unknown[] {
+  return content.map((part) =>
+    isPlainObject(part) && (part.type === "input_text" || part.type === "output_text")
+      ? { ...part, type: "text" }
+      : part,
+  );
+}
+
 /**
  * Validate that *data* follows the standard messages schema.
  *
