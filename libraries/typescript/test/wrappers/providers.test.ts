@@ -115,9 +115,11 @@ describe("wrapBedrock", () => {
         this.input = input;
       }
     }
+    const image = { format: "png", source: { s3Location: { uri: "s3://example/image.png" } } };
+    const reasoningContent = { reasoningText: { text: "Think about the prompt.", signature: "proof" } };
     const client: any = {
       send: async () => ({
-        output: { message: { role: "assistant", content: [{ text: "hi from bedrock" }] } },
+        output: { message: { role: "assistant", content: [{ text: "hi from bedrock" }, { reasoningContent }] } },
         usage: { inputTokens: 12, outputTokens: 5, totalTokens: 17 },
       }),
     };
@@ -126,7 +128,7 @@ describe("wrapBedrock", () => {
       new ConverseCommand({
         modelId: "anthropic.claude-3-5-sonnet",
         system: [{ text: "Be concise." }],
-        messages: [{ role: "user", content: [{ text: "hello" }] }],
+        messages: [{ role: "user", content: [{ text: "hello" }, { image }] }],
         inferenceConfig: { temperature: 0.7, maxTokens: 256 },
       }),
     );
@@ -136,11 +138,27 @@ describe("wrapBedrock", () => {
     expect(span.model).toBe("anthropic.claude-3-5-sonnet");
     expect(span.input).toEqual({
       messages: [
-        { role: "system", content: "Be concise." },
-        { role: "user", content: "hello" },
+        { role: "system", content: [{ type: "input_text", text: "Be concise." }] },
+        {
+          role: "user",
+          content: [
+            { type: "input_text", text: "hello" },
+            { type: "input_image", image },
+          ],
+        },
       ],
     });
-    expect(span.output).toEqual({ messages: [{ role: "assistant", content: "hi from bedrock" }] });
+    expect(span.output).toEqual({
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "output_text", text: "hi from bedrock" },
+            { type: "reasoning", reasoningContent },
+          ],
+        },
+      ],
+    });
     expect(span.token_usage).toEqual({ prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 });
     expect(span.model_parameters).toEqual({ temperature: 0.7, maxTokens: 256 });
   });
@@ -153,8 +171,9 @@ describe("wrapBedrock", () => {
       }
     }
     async function* stream() {
-      yield { contentBlockDelta: { delta: { text: "Hel" } } };
-      yield { contentBlockDelta: { delta: { text: "lo" } } };
+      yield { contentBlockDelta: { contentBlockIndex: 0, delta: { reasoningContent: { text: "Think." } } } };
+      yield { contentBlockDelta: { contentBlockIndex: 1, delta: { text: "Hel" } } };
+      yield { contentBlockDelta: { contentBlockIndex: 1, delta: { text: "lo" } } };
       yield { metadata: { usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 } } };
     }
     const client: any = {
@@ -173,7 +192,18 @@ describe("wrapBedrock", () => {
     await flush();
 
     const span = llmSpan();
-    expect(span.output).toEqual({ messages: [{ role: "assistant", content: "Hello" }] });
+    expect(span.output).toEqual({
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "reasoning", reasoningContent: { reasoningText: { text: "Think." } } },
+            { type: "output_text", text: "Hello" },
+          ],
+        },
+      ],
+    });
+    expect(span.metadata).toMatchObject({ reasoning_summary: "Think." });
     expect(span.token_usage).toEqual({ prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 });
   });
 });
