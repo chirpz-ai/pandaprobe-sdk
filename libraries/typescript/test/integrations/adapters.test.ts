@@ -128,6 +128,10 @@ describe("OpenAI Agents — trace processor", () => {
   it("captures current ResponseSpanData fields and propagates through task/turn spans", async () => {
     const adapter = new OpenAIAgentsAdapter();
     const proc = adapter.createTraceProcessor();
+    const prompt = { type: "input_text", text: "What is in this image?" };
+    const image = { type: "input_image", image_url: "https://example.com/photo.png", detail: "low" };
+    const answer = { type: "output_text", text: "Paris.", annotations: [] };
+    const refusal = { type: "refusal", refusal: "I cannot identify the person shown." };
 
     // @openai/agents >=0.18 exposes third-party response tracing data through
     // `_input` and `_response`, and nests response spans below a turn span.
@@ -137,7 +141,7 @@ describe("OpenAI Agents — trace processor", () => {
         {
           type: "message",
           role: "user",
-          content: [{ type: "input_text", text: "What is the capital of France?" }],
+          content: [prompt, image],
         },
       ],
       _response: {
@@ -149,7 +153,7 @@ describe("OpenAI Agents — trace processor", () => {
           {
             type: "message",
             role: "assistant",
-            content: [{ type: "output_text", text: "Paris." }],
+            content: [answer, refusal],
           },
         ],
         usage: {
@@ -205,10 +209,10 @@ describe("OpenAI Agents — trace processor", () => {
     const input = {
       messages: [
         { role: "system", content: "You are concise." },
-        { role: "user", content: "What is the capital of France?" },
+        { role: "user", content: [{ ...prompt, type: "text" }, image] },
       ],
     };
-    const output = { messages: [{ role: "assistant", content: "Paris." }] };
+    const output = { messages: [{ role: "assistant", content: [{ ...answer, type: "text" }, refusal] }] };
 
     expect(llm).toMatchObject({
       name: "gpt-5.6-terra",
@@ -234,19 +238,22 @@ describe("OpenAI Agents — trace processor", () => {
       token_usage: { prompt_tokens: 14, completion_tokens: 6, total_tokens: 20 },
       metadata: { turn: 1, agent_name: "Assistant" },
     });
-    expect(body.input).toEqual({ messages: [{ role: "user", content: "What is the capital of France?" }] });
+    expect(body.input).toEqual({ messages: [input.messages[1]] });
     expect(body.output).toEqual(output);
+    expect(prompt.type).toBe("input_text");
+    expect(answer.type).toBe("output_text");
   });
 
   it("builds a root CHAIN span and maps the SDK span tree with normalized I/O", async () => {
     const adapter = new OpenAIAgentsAdapter({ tags: ["agents"] });
     const proc = adapter.createTraceProcessor();
+    const message = { role: "assistant", content: null, refusal: "I cannot share the report." };
 
     const gen = {
       type: "generation",
       model: "gpt-4o",
       input: [{ role: "user", content: "hi" }],
-      output: [{ role: "assistant", content: "hello" }],
+      output: [message],
       usage: { input_tokens: 7, output_tokens: 3 },
     };
     proc.onTraceStart({ traceId: "tr1", name: "MyAgent" });
@@ -278,22 +285,19 @@ describe("OpenAI Agents — trace processor", () => {
     expect(llm.model).toBe("gpt-4o");
     expect(llm.token_usage).toEqual({ prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 });
     expect(llm.input).toEqual({ messages: [{ role: "user", content: "hi" }] });
-    expect(llm.output).toEqual({ messages: [{ role: "assistant", content: "hello" }] });
+    expect(llm.output).toEqual({ messages: [message] });
 
     // LLM I/O propagates to the parent AGENT span.
     expect(agent.input).toEqual({ messages: [{ role: "user", content: "hi" }] });
-    expect(agent.output).toEqual({ messages: [{ role: "assistant", content: "hello" }] });
+    expect(agent.output).toEqual({ messages: [message] });
 
     // Trace I/O: trimmed input (last user message) + latest LLM output.
     expect(body.input).toEqual({ messages: [{ role: "user", content: "hi" }] });
-    expect(body.output).toEqual({ messages: [{ role: "assistant", content: "hello" }] });
+    expect(body.output).toEqual({ messages: [message] });
 
     // Root CHAIN holds the full conversation (input messages + output messages).
     expect(root.output).toEqual({
-      messages: [
-        { role: "user", content: "hi" },
-        { role: "assistant", content: "hello" },
-      ],
+      messages: [{ role: "user", content: "hi" }, message],
     });
     expect(body.status).toBe("COMPLETED");
   });
