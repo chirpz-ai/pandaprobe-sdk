@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pandaprobe.client import get_client
 from pandaprobe.schemas import SpanKind
@@ -46,6 +46,14 @@ def extract_responses_params(kwargs: dict[str, Any]) -> dict[str, Any]:
     return {k: safe_serialize(v) for k, v in kwargs.items() if k in SAFE_RESPONSES_PARAMS}
 
 
+def normalize_responses_message(message: Any, text_type: Literal["input_text", "output_text"]) -> Any:
+    """Serialize a Responses item, giving message text a typed content array."""
+    item = safe_serialize(message)
+    if isinstance(item, dict) and "role" in item and isinstance(item.get("content"), str):
+        return {**item, "content": [{"type": text_type, "text": item["content"]}]}
+    return item
+
+
 def normalize_responses_input(cleaned_kwargs: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     """Convert Responses API ``input`` + ``instructions`` into standard messages format."""
     messages: list[dict[str, Any]] = []
@@ -58,13 +66,8 @@ def normalize_responses_input(cleaned_kwargs: dict[str, Any]) -> dict[str, list[
         messages.append({"role": "user", "content": inp})
     elif isinstance(inp, list):
         for item in inp:
-            if isinstance(item, dict) and "role" in item:
-                messages.append(safe_serialize(item))
-            elif isinstance(item, str):
-                messages.append({"role": "user", "content": item})
-            else:
-                messages.append(safe_serialize(item))
-    return {"messages": messages}
+            messages.append({"role": "user", "content": item} if isinstance(item, str) else item)
+    return {"messages": [normalize_responses_message(item, "input_text") for item in messages]}
 
 
 def enter_responses_span(cleaned_kwargs: dict[str, Any], method_name: str = "openai-response"):
