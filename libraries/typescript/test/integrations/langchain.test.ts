@@ -86,4 +86,32 @@ describe("LangChainCallbackHandler", () => {
     expect(llm.token_usage).toEqual({ prompt_tokens: 6, completion_tokens: 4, total_tokens: 10 });
     expect((llm.metadata as Record<string, unknown>).reasoning_summary).toBe("let me reason");
   });
+
+  it("normalizes provider text and captures only the visible refusal from message metadata", async () => {
+    const h = new LangChainCallbackHandler();
+    const prompt = { type: "input_text", text: "Describe the image." };
+    const image = { type: "input_image", image_url: "https://example.com/photo.png" };
+    const answer = { type: "output_text", text: "It shows a person.", annotations: [] };
+    const otherPart = { type: "image", mimeType: "image/png", data: "generated" };
+    const refusal = "I cannot identify them.";
+    h.handleChainStart({ name: "agent" }, { messages: [["human", [prompt, image]]] }, "root");
+    h.handleChainEnd(
+      {
+        messages: [
+          {
+            _getType: () => "ai",
+            content: [answer, otherPart],
+            additional_kwargs: { refusal, reasoning: "Internal draft" },
+          },
+        ],
+      },
+      "root",
+    );
+    await flush();
+
+    expect(lastTrace().input).toEqual({ messages: [{ role: "user", content: [{ ...prompt, type: "text" }, image] }] });
+    expect(lastTrace().output).toEqual({
+      messages: [{ role: "assistant", content: [{ ...answer, type: "text" }, otherPart], refusal }],
+    });
+  });
 });
