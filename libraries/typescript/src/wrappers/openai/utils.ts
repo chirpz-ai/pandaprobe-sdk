@@ -33,6 +33,15 @@ export function extractResponsesParams(kwargs: Record<string, unknown>): Record<
   return out;
 }
 
+/** Serialize a Responses item, giving message text a typed content array. */
+export function normalizeResponsesMessage(message: unknown, textType: "input_text" | "output_text"): unknown {
+  const item = safeSerialize(message);
+  if (item && typeof item === "object" && "role" in item && "content" in item && typeof item.content === "string") {
+    return { ...item, content: [{ type: textType, text: item.content }] };
+  }
+  return item;
+}
+
 /** Convert Responses API `input` + `instructions` into the standard messages format. */
 export function normalizeResponsesInput(kwargs: Record<string, unknown>): { messages: unknown[] } {
   const messages: unknown[] = [];
@@ -45,16 +54,10 @@ export function normalizeResponsesInput(kwargs: Record<string, unknown>): { mess
     messages.push({ role: "user", content: inp });
   } else if (Array.isArray(inp)) {
     for (const item of inp) {
-      if (item && typeof item === "object" && "role" in item) {
-        messages.push(safeSerialize(item));
-      } else if (typeof item === "string") {
-        messages.push({ role: "user", content: item });
-      } else {
-        messages.push(safeSerialize(item));
-      }
+      messages.push(typeof item === "string" ? { role: "user", content: item } : item);
     }
   }
-  return { messages };
+  return { messages: messages.map((item) => normalizeResponsesMessage(item, "input_text")) };
 }
 
 /**
