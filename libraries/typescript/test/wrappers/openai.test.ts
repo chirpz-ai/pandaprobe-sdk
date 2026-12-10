@@ -104,6 +104,33 @@ describe("wrapOpenAI — chat.completions", () => {
     expect(span.completion_start_time).toBeTruthy();
   });
 
+  it.each([null, "The document is private."])("records refusal fragments with content %j", async (content) => {
+    const chunks = [
+      { choices: [{ delta: { content, refusal: "I cannot " } }] },
+      { choices: [{ delta: { refusal: "share that." } }] },
+    ];
+    async function* gen() {
+      yield* chunks;
+    }
+    const client: any = { chat: { completions: { create: async () => gen() } } };
+    wrapOpenAI(client);
+    const stream = await client.chat.completions.create({
+      model: "gpt-4o",
+      messages: [{ role: "user", content: "Send the document." }],
+      stream: true,
+    });
+    const collected = [];
+    for await (const chunk of stream) {
+      collected.push(chunk);
+    }
+    expect(collected).toEqual(chunks);
+    await flush();
+
+    const expected = { messages: [{ role: "assistant", content, refusal: "I cannot share that." }] };
+    expect(llmSpan().output).toEqual(expected);
+    expect(lastTrace().output).toEqual(expected);
+  });
+
   it("finalizes the span as ERROR when a blocking call throws", async () => {
     const client: any = {
       chat: {
