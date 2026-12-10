@@ -26,6 +26,7 @@ from pandaprobe.wrappers._base import (
     safe_serialize,
 )
 from pandaprobe.wrappers.bedrock.utils import (
+    assemble_converse_stream_content,
     enter_bedrock_span,
     map_converse_usage,
     map_invoke_model_usage,
@@ -169,7 +170,7 @@ def _finish_converse_span(span_ctx: Any, response: Any, model_id: str | None) ->
             span_ctx.set_output(
                 {
                     "messages": [
-                        {**safe_serialize(message), "content": normalize_converse_content(content, "output_text")}
+                        {**safe_serialize(message), "content": normalize_converse_content(content, "output")}
                     ],
                 }
             )
@@ -287,30 +288,30 @@ class _ConverseStreamMixin:
         self._span_ctx = span_ctx
         self._model_id = model_id
         self._first_text = True
-        self._content_parts: dict[int, dict[str, list[str]]] = {}
+        self._content_parts: dict[int, dict[str, list[Any]]] = {}
         self._usage: dict[str, int] = {}
         self._finalized = False
 
     def _handle_event(self, event: Any) -> None:
         if not isinstance(event, dict):
             return
-        if isinstance(block := event.get("contentBlockDelta"), dict):
-            delta = block.get("delta")
-            if isinstance(delta, dict):
-                index = block.get("contentBlockIndex", 0)
-                parts = self._content_parts.setdefault(index if isinstance(index, int) else 0, {})
-                text = delta.get("text")
-                if isinstance(text, str) and text:
-                    if self._first_text and self._span_ctx is not None:
+        for event_key, payload_key in (("contentBlockStart", "start"), ("contentBlockDelta", "delta")):
+            block = event.get(event_key)
+            if not isinstance(block, dict) or not isinstance(payload := block.get(payload_key), dict):
+                continue
+            index = block.get("contentBlockIndex", 0)
+            parts = self._content_parts.setdefault(index if isinstance(index, int) else 0, {})
+            for key, value in payload.items():
+                if key == "text":
+                    if not isinstance(value, str):
+                        continue
+                    if value and self._first_text and self._span_ctx is not None:
                         self._span_ctx.set_completion_start_time(datetime.now(timezone.utc))
                         self._first_text = False
-                    parts.setdefault("text", []).append(text)
-                rc = delta.get("reasoningContent")
-                if isinstance(rc, dict):
-                    rtext = rc.get("text")
-                    if isinstance(rtext, str) and rtext:
-                        parts.setdefault("reasoningContent", []).append(rtext)
-        elif "metadata" in event:
+                elif key in ("reasoningContent", "toolUse", "image") and not isinstance(value, dict):
+                    continue
+                parts.setdefault(key, []).append(value)
+        if "metadata" in event:
             meta = event["metadata"]
             if isinstance(meta, dict):
                 mapped = map_converse_usage(meta.get("usage"))
@@ -340,20 +341,10 @@ class _ConverseStreamMixin:
                 logger.debug("error_llm_span failed during Bedrock Converse finalize", exc_info=True)
             return
         try:
-            content = [
-                {"text": "".join(chunks)}
-                if key == "text"
-                else {"reasoningContent": {"reasoningText": {"text": "".join(chunks)}}}
-                for _, parts in sorted(self._content_parts.items())
-                for key, chunks in parts.items()
-            ]
+            content = assemble_converse_stream_content(self._content_parts)
             if content:
                 span.set_output(
-                    {
-                        "messages": [
-                            {"role": "assistant", "content": normalize_converse_content(content, "output_text")}
-                        ]
-                    },
+                    {"messages": [{"role": "assistant", "content": normalize_converse_content(content, "output")}]},
                 )
             reasoning = _converse_reasoning(content)
             if reasoning:
