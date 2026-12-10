@@ -139,6 +139,94 @@ function assembleImage(chunks: Any[]): Record<string, unknown> {
   return image;
 }
 
+function joinAdjacentText(parts: Any[]): Any[] {
+  const result: Any[] = [];
+  let text: string[] = [];
+  for (const part of parts) {
+    if (part && typeof part === "object" && Object.keys(part).length === 1 && typeof part.text === "string") {
+      text.push(part.text);
+      continue;
+    }
+    if (text.length > 0) {
+      result.push({ text: text.join("") });
+      text = [];
+    }
+    result.push(part);
+  }
+  if (text.length > 0) {
+    result.push({ text: text.join("") });
+  }
+  return result;
+}
+
+function mergeCitationLocation(previous: Any, delta: Any): Any {
+  // AWS locations are a union.
+  const [previousKind] = Object.keys(previous);
+  const [kind] = Object.keys(delta);
+  if (previousKind === undefined) {
+    return delta;
+  }
+  if (kind === undefined) {
+    return previous;
+  }
+  if (kind !== previousKind) {
+    return null;
+  }
+  const current = previous[kind];
+  const fields = delta[kind];
+  if (!current || typeof current !== "object" || Array.isArray(current)) {
+    return null;
+  }
+  if (!fields || typeof fields !== "object" || Array.isArray(fields)) {
+    return null;
+  }
+  if (Object.entries(fields).some(([key, value]) => Object.hasOwn(current, key) && current[key] !== value)) {
+    return null;
+  }
+  return { [kind]: { ...current, ...fields } };
+}
+
+/** Merge a block's citation fragments until their source or location changes. */
+function assembleCitations(chunks: Any[]): Record<string, Any>[] {
+  const citations: Record<string, Any>[] = [];
+  let citation: Record<string, Any> = {};
+  for (const chunk of chunks) {
+    if (!chunk || typeof chunk !== "object") {
+      continue;
+    }
+    const { sourceContent, ...fields } = chunk;
+    const previousLocation = citation.location;
+    const location = fields.location;
+    const mergedLocation = previousLocation && location ? mergeCitationLocation(previousLocation, location) : location;
+    const locationChanged = location != null && mergedLocation === null;
+    const sourceChanged = ["title", "source"].some(
+      (key) => Object.hasOwn(citation, key) && Object.hasOwn(fields, key) && citation[key] !== fields[key],
+    );
+    if (locationChanged || sourceChanged) {
+      citations.push(citation);
+      citation = {};
+    } else if (mergedLocation != null) {
+      fields.location = mergedLocation;
+    }
+    Object.assign(citation, fields);
+    if (Array.isArray(sourceContent)) {
+      citation.sourceContent ??= [];
+      for (const part of sourceContent) {
+        citation.sourceContent.push(part);
+      }
+    }
+  }
+  if (Object.keys(citation).length > 0) {
+    citations.push(citation);
+  }
+  for (const citation of citations) {
+    if (citation.sourceContent) {
+      citation.sourceContent = joinAdjacentText(citation.sourceContent);
+    }
+  }
+  return citations;
+}
+
 /** Reassemble AWS start and delta events into Converse message blocks. */
 export function assembleConverseStreamContent(
   contentParts: Map<number, Map<string, Any[]>>,
@@ -152,7 +240,12 @@ export function assembleConverseStreamContent(
         }
       } else if (key === "citation") {
         const text = parts.get("text");
-        content.push({ citationsContent: { citations: chunks, ...(text && { content: [{ text: text.join("") }] }) } });
+        content.push({
+          citationsContent: {
+            citations: assembleCitations(chunks),
+            ...(text && { content: [{ text: text.join("") }] }),
+          },
+        });
       } else if (key === "reasoningContent") {
         const reasoningText: Record<string, string> = {};
         for (const field of ["text", "signature"]) {
@@ -179,7 +272,7 @@ export function assembleConverseStreamContent(
         );
         const results = chunks.filter(Array.isArray).flat();
         if (results.length > 0) {
-          toolResult.content = results;
+          toolResult.content = joinAdjacentText(results);
         }
         content.push({ toolResult });
       } else if (key === "image") {
