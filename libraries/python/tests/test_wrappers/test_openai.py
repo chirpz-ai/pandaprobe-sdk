@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -235,7 +236,7 @@ class TestReasoningTokens:
 class TestResponsesBaseUtilities:
     def test_normalize_responses_input_string(self):
         result = normalize_responses_input({"input": "Hello"})
-        assert result == {"messages": [{"role": "user", "content": "Hello"}]}
+        assert result == {"messages": [{"role": "user", "content": [{"type": "input_text", "text": "Hello"}]}]}
 
     def test_normalize_responses_input_with_instructions(self):
         result = normalize_responses_input(
@@ -246,8 +247,8 @@ class TestResponsesBaseUtilities:
         )
         assert result == {
             "messages": [
-                {"role": "system", "content": "Be helpful."},
-                {"role": "user", "content": "Hi"},
+                {"role": "system", "content": [{"type": "input_text", "text": "Be helpful."}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
             ]
         }
 
@@ -261,7 +262,18 @@ class TestResponsesBaseUtilities:
                 ]
             }
         )
-        assert len(result["messages"]) == 3
+        assert result["messages"] == [
+            {"role": "user", "content": [{"type": "input_text", "text": "First"}]},
+            {"role": "assistant", "content": [{"type": "input_text", "text": "Response"}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "Second"}]},
+        ]
+
+    def test_responses_input_retains_media_and_roleless_items(self):
+        photo = {"type": "input_image", "image_url": "https://example.com/photo.png", "detail": "high"}
+        file = {"type": "input_file", "file_id": "file-reference"}
+        tool_result = {"type": "function_call_output", "call_id": "call-1", "output": "ready"}
+        messages = [{"role": "user", "content": [photo, file]}, tool_result]
+        assert normalize_responses_input({"input": messages}) == {"messages": messages}
 
     def test_extract_responses_params(self):
         kwargs = {
@@ -298,7 +310,11 @@ def _make_mock_responses_client():
     message_item = SimpleNamespace(
         type="message",
         role="assistant",
-        content=[SimpleNamespace(type="output_text", text="A list is mutable, a tuple is not.")],
+        content=[
+            SimpleNamespace(type="output_text", text="A list is mutable, a tuple is not.", annotations=[]),
+            SimpleNamespace(type="refusal", refusal="I can't provide that detail."),
+        ],
+        phase="final_answer",
         status="completed",
     )
 
@@ -324,18 +340,31 @@ def _make_mock_responses_client():
 class TestResponsesAPI:
     @respx.mock
     def test_sync_responses_blocking(self):
-        respx.post("http://testserver/traces").mock(return_value=httpx.Response(202, json={}))
+        route = respx.post("http://testserver/traces").mock(return_value=httpx.Response(202, json={}))
         mock_client, create_fn, _ = _make_mock_responses_client()
         wrap_openai(mock_client)
 
-        result = mock_client.responses.create(
-            model="gpt-5.4-nano",
-            input="What is a list vs tuple?",
-            reasoning={"effort": "low"},
-        )
+        with pandaprobe.start_trace("responses-normalization"):
+            result = mock_client.responses.create(
+                model="gpt-5.4-nano",
+                input="What is a list vs tuple?",
+                reasoning={"effort": "low"},
+            )
 
         create_fn.assert_called_once()
         assert result.output_text == "A list is mutable, a tuple is not."
+        pandaprobe.flush()
+        trace = json.loads(route.calls.last.request.content)
+        span = trace["spans"][0]
+        assert span["input"]["messages"] == [
+            {"role": "user", "content": [{"type": "input_text", "text": "What is a list vs tuple?"}]}
+        ]
+        message = span["output"]["messages"][0]
+        assert message["phase"] == "final_answer"
+        assert message["content"] == [
+            {"type": "output_text", "text": result.output_text, "annotations": []},
+            {"type": "refusal", "refusal": "I can't provide that detail."},
+        ]
 
     @respx.mock
     def test_responses_returns_original_response(self):
