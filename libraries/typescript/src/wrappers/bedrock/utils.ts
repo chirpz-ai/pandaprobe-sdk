@@ -63,11 +63,11 @@ const CONVERSE_TYPES: ReadonlyMap<string, string> = new Map([
   ["reasoningContent", "reasoning"],
 ]);
 
-/** Tag Converse blocks with OpenAI-style types while preserving native fields. */
-export function normalizeConverseContent(content: unknown, textType: "input_text" | "output_text"): unknown {
+/** Tag Converse blocks for traces while preserving native fields. */
+export function normalizeConverseContent(content: unknown, direction: "input" | "output"): unknown {
   const data = safeSerialize(content);
   if (typeof data === "string") {
-    return [{ type: textType, text: data }];
+    return [{ type: "text", text: data }];
   }
   if (!Array.isArray(data)) {
     return data;
@@ -82,21 +82,116 @@ export function normalizeConverseContent(content: unknown, textType: "input_text
       return block;
     }
     if (key === "text") {
-      return { type: textType, ...block };
+      return { type: "text", ...block };
     }
     if (key === "image") {
-      return { type: textType === "input_text" ? "input_image" : "image", ...block };
+      return { type: direction === "input" ? "input_image" : "image", ...block };
     }
     if (key === "citationsContent" && Array.isArray(block.citationsContent?.content)) {
       const texts = block.citationsContent.content
         .map((part: Any) => part?.text)
         .filter((text: unknown): text is string => typeof text === "string");
       if (texts.length > 0) {
-        return { type: textType, text: texts.join(""), ...block };
+        return { type: "text", text: texts.join(""), ...block };
       }
     }
     return { type: CONVERSE_TYPES.get(key) ?? key, ...block };
   });
+}
+
+function joinConverseBytes(chunks: Uint8Array[]): Uint8Array {
+  const bytes = new Uint8Array(chunks.reduce((size, chunk) => size + chunk.byteLength, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+function assembleToolUse(chunks: Any[]): Record<string, unknown> {
+  const toolUse = Object.assign({}, ...chunks);
+  const inputs = chunks.map((chunk) => chunk.input).filter((input): input is string => typeof input === "string");
+  if (inputs.length > 0) {
+    const raw = inputs.join("");
+    try {
+      toolUse.input = JSON.parse(raw);
+    } catch {
+      toolUse.input = raw;
+    }
+  }
+  return toolUse;
+}
+
+function assembleImage(chunks: Any[]): Record<string, unknown> {
+  const image = Object.assign({}, ...chunks);
+  const sources = chunks.map((chunk) => chunk.source).filter(Boolean);
+  if (sources.length > 0) {
+    const source = Object.assign({}, ...sources);
+    const bytes = sources
+      .map((item) => item.bytes)
+      .filter((value): value is Uint8Array => value instanceof Uint8Array);
+    if (bytes.length > 0) {
+      source.bytes = joinConverseBytes(bytes);
+    }
+    image.source = source;
+  }
+  return image;
+}
+
+/** Reassemble AWS start and delta events into Converse message blocks. */
+export function assembleConverseStreamContent(
+  contentParts: Map<number, Map<string, Any[]>>,
+): Record<string, unknown>[] {
+  const content: Record<string, unknown>[] = [];
+  for (const [, parts] of Array.from(contentParts.entries()).sort(([a], [b]) => a - b)) {
+    for (const [key, chunks] of parts) {
+      if (key === "text") {
+        if (!parts.has("citation")) {
+          content.push({ text: chunks.join("") });
+        }
+      } else if (key === "citation") {
+        const text = parts.get("text");
+        content.push({ citationsContent: { citations: chunks, ...(text && { content: [{ text: text.join("") }] }) } });
+      } else if (key === "reasoningContent") {
+        const reasoningText: Record<string, string> = {};
+        for (const field of ["text", "signature"]) {
+          const values = chunks.map((chunk) => chunk[field]).filter((value) => typeof value === "string");
+          if (values.length > 0) {
+            reasoningText[field] = values.join("");
+          }
+        }
+        if (Object.keys(reasoningText).length > 0) {
+          content.push({ reasoningContent: { reasoningText } });
+        }
+        const redacted = chunks
+          .map((chunk) => chunk.redactedContent)
+          .filter((value): value is Uint8Array => value instanceof Uint8Array);
+        if (redacted.length > 0) {
+          content.push({ reasoningContent: { redactedContent: joinConverseBytes(redacted) } });
+        }
+      } else if (key === "toolUse") {
+        content.push({ toolUse: assembleToolUse(chunks) });
+      } else if (key === "toolResult") {
+        const toolResult = Object.assign(
+          {},
+          ...chunks.filter((chunk) => chunk && typeof chunk === "object" && !Array.isArray(chunk)),
+        );
+        const results = chunks.filter(Array.isArray).flat();
+        if (results.length > 0) {
+          toolResult.content = results;
+        }
+        content.push({ toolResult });
+      } else if (key === "image") {
+        content.push({ image: assembleImage(chunks) });
+      } else {
+        for (const chunk of chunks) {
+          content.push({ [key]: chunk });
+        }
+      }
+    }
+  }
+  return content;
 }
 
 /** Convert Converse API `system` + `messages` into the universal schema. */
@@ -104,7 +199,7 @@ export function normalizeConverseInput(input: Record<string, unknown>): { messag
   const messages: unknown[] = [];
   const system = (input as Any).system;
   if (system != null) {
-    messages.push({ role: "system", content: normalizeConverseContent(system, "input_text") });
+    messages.push({ role: "system", content: normalizeConverseContent(system, "input") });
   }
   const raw = (input as Any).messages;
   if (Array.isArray(raw)) {
@@ -114,7 +209,7 @@ export function normalizeConverseInput(input: Record<string, unknown>): { messag
       }
       messages.push({
         role: normalizeRole(msg.role ?? "user"),
-        content: normalizeConverseContent(msg.content, "input_text"),
+        content: normalizeConverseContent(msg.content, "input"),
       });
     }
   }
