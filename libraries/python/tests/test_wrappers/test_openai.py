@@ -236,7 +236,7 @@ class TestReasoningTokens:
 class TestResponsesBaseUtilities:
     def test_normalize_responses_input_string(self):
         result = normalize_responses_input({"input": "Hello"})
-        assert result == {"messages": [{"role": "user", "content": [{"type": "input_text", "text": "Hello"}]}]}
+        assert result == {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]}
 
     def test_normalize_responses_input_with_instructions(self):
         result = normalize_responses_input(
@@ -247,8 +247,8 @@ class TestResponsesBaseUtilities:
         )
         assert result == {
             "messages": [
-                {"role": "system", "content": [{"type": "input_text", "text": "Be helpful."}]},
-                {"role": "user", "content": [{"type": "input_text", "text": "Hi"}]},
+                {"role": "system", "content": [{"type": "text", "text": "Be helpful."}]},
+                {"role": "user", "content": [{"type": "text", "text": "Hi"}]},
             ]
         }
 
@@ -263,17 +263,21 @@ class TestResponsesBaseUtilities:
             }
         )
         assert result["messages"] == [
-            {"role": "user", "content": [{"type": "input_text", "text": "First"}]},
-            {"role": "assistant", "content": [{"type": "input_text", "text": "Response"}]},
-            {"role": "user", "content": [{"type": "input_text", "text": "Second"}]},
+            {"role": "user", "content": [{"type": "text", "text": "First"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Response"}]},
+            {"role": "user", "content": [{"type": "text", "text": "Second"}]},
         ]
 
     def test_responses_input_retains_media_and_roleless_items(self):
         photo = {"type": "input_image", "image_url": "https://example.com/photo.png", "detail": "high"}
         file = {"type": "input_file", "file_id": "file-reference"}
         tool_result = {"type": "function_call_output", "call_id": "call-1", "output": "ready"}
-        messages = [{"role": "user", "content": [photo, file]}, tool_result]
-        assert normalize_responses_input({"input": messages}) == {"messages": messages}
+        native_text = {"type": "input_text", "text": "Describe the file."}
+        messages = [{"role": "user", "content": [native_text, photo, file]}, tool_result]
+        assert normalize_responses_input({"input": messages}) == {
+            "messages": [{"role": "user", "content": [{**native_text, "type": "text"}, photo, file]}, tool_result]
+        }
+        assert messages[0]["content"][0]["type"] == "input_text"
 
     def test_extract_responses_params(self):
         kwargs = {
@@ -353,16 +357,17 @@ class TestResponsesAPI:
 
         create_fn.assert_called_once()
         assert result.output_text == "A list is mutable, a tuple is not."
+        assert result.output[1].content[0].type == "output_text"
         pandaprobe.flush()
         trace = json.loads(route.calls.last.request.content)
         span = trace["spans"][0]
         assert span["input"]["messages"] == [
-            {"role": "user", "content": [{"type": "input_text", "text": "What is a list vs tuple?"}]}
+            {"role": "user", "content": [{"type": "text", "text": "What is a list vs tuple?"}]}
         ]
         message = span["output"]["messages"][0]
         assert message["phase"] == "final_answer"
         assert message["content"] == [
-            {"type": "output_text", "text": result.output_text, "annotations": []},
+            {"type": "text", "text": result.output_text, "annotations": []},
             {"type": "refusal", "refusal": "I can't provide that detail."},
         ]
 
