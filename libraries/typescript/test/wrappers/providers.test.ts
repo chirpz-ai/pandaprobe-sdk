@@ -172,21 +172,44 @@ describe("wrapBedrock", () => {
     }
     const start = (contentBlockIndex: number, start: unknown) => ({ contentBlockStart: { contentBlockIndex, start } });
     const delta = (contentBlockIndex: number, delta: unknown) => ({ contentBlockDelta: { contentBlockIndex, delta } });
-    const citation = { title: "Source", sourceContent: [{ text: "Evidence" }] };
+    const citation = {
+      title: "Source",
+      source: "source-1",
+      location: { documentChar: { documentIndex: 0, start: 10, end: 24 } },
+      sourceContent: [{ text: "Evidence here." }],
+    };
+    const secondCitation = {
+      title: "Source",
+      source: "source-1",
+      location: { documentChar: { documentIndex: 0, start: 30, end: 36 } },
+      sourceContent: [{ text: "More." }],
+    };
+    const thirdCitation = { title: "Another source", source: "source-2", sourceContent: [{ text: "Other." }] };
     const events = [
       delta(0, { reasoningContent: { text: "Think." } }),
       delta(0, { reasoningContent: { signature: "signed" } }),
       delta(1, { reasoningContent: { redactedContent: Uint8Array.of(0, 255) } }),
       delta(1, { reasoningContent: { redactedContent: Uint8Array.of(2) } }),
       delta(2, { text: "Hel" }),
-      delta(2, { citation }),
+      delta(2, { citation: { title: "Source", location: { documentChar: { documentIndex: 0, start: 10 } } } }),
+      delta(2, { citation: { sourceContent: [{ text: "Evidence " }] } }),
+      delta(2, {
+        citation: {
+          source: "source-1",
+          location: { documentChar: { end: 24 } },
+          sourceContent: [{ text: "here." }],
+        },
+      }),
+      delta(2, { citation: secondCitation }),
+      delta(2, { citation: thirdCitation }),
       delta(2, { text: "lo" }),
       start(3, { toolUse: { toolUseId: "call-1", name: "lookup" } }),
       delta(3, { toolUse: { input: '{"id":' } }),
       delta(3, { toolUse: { input: "7}" } }),
       start(4, { toolResult: { toolUseId: "call-1", status: "error" } }),
-      delta(4, { toolResult: [{ text: "Failed." }] }),
-      delta(4, { toolResult: [{ json: { detail: "not found" } }] }),
+      delta(4, { toolResult: [{ text: "Fai" }, { text: "led" }] }),
+      delta(4, { toolResult: [{ text: "." }, { json: { detail: "not found" } }, { text: "Check" }] }),
+      delta(4, { toolResult: [{ text: " ID." }] }),
       start(5, { image: { format: "png" } }),
       delta(5, { image: { source: { bytes: Uint8Array.of(137, 80) } } }),
       delta(5, { image: { source: { bytes: Uint8Array.of(78, 71) } } }),
@@ -226,7 +249,7 @@ describe("wrapBedrock", () => {
             {
               type: "text",
               text: "Hello",
-              citationsContent: { content: [{ text: "Hello" }], citations: [citation] },
+              citationsContent: { content: [{ text: "Hello" }], citations: [citation, secondCitation, thirdCitation] },
             },
             { type: "function_call", toolUse: { toolUseId: "call-1", name: "lookup", input: { id: 7 } } },
             {
@@ -234,7 +257,7 @@ describe("wrapBedrock", () => {
               toolResult: {
                 toolUseId: "call-1",
                 status: "error",
-                content: [{ text: "Failed." }, { json: { detail: "not found" } }],
+                content: [{ text: "Failed." }, { json: { detail: "not found" } }, { text: "Check ID." }],
               },
             },
             { type: "image", image: { format: "png", source: { bytes: { 0: 137, 1: 80, 2: 78, 3: 71 } } } },
