@@ -33,6 +33,28 @@ export function extractResponsesParams(kwargs: Record<string, unknown>): Record<
   return out;
 }
 
+/** Record visible Responses text with the same tag as other trace messages. */
+export function normalizeResponsesMessage(message: unknown): unknown {
+  const item = safeSerialize(message);
+  if (!item || typeof item !== "object" || !("role" in item) || !("content" in item)) {
+    return item;
+  }
+  if (typeof item.content === "string") {
+    return { ...item, content: [{ type: "text", text: item.content }] };
+  }
+  if (Array.isArray(item.content)) {
+    return {
+      ...item,
+      content: item.content.map((part) =>
+        part && typeof part === "object" && (part.type === "input_text" || part.type === "output_text")
+          ? { ...part, type: "text" }
+          : part,
+      ),
+    };
+  }
+  return item;
+}
+
 /** Convert Responses API `input` + `instructions` into the standard messages format. */
 export function normalizeResponsesInput(kwargs: Record<string, unknown>): { messages: unknown[] } {
   const messages: unknown[] = [];
@@ -45,16 +67,10 @@ export function normalizeResponsesInput(kwargs: Record<string, unknown>): { mess
     messages.push({ role: "user", content: inp });
   } else if (Array.isArray(inp)) {
     for (const item of inp) {
-      if (item && typeof item === "object" && "role" in item) {
-        messages.push(safeSerialize(item));
-      } else if (typeof item === "string") {
-        messages.push({ role: "user", content: item });
-      } else {
-        messages.push(safeSerialize(item));
-      }
+      messages.push(typeof item === "string" ? { role: "user", content: item } : item);
     }
   }
-  return { messages };
+  return { messages: messages.map(normalizeResponsesMessage) };
 }
 
 /**

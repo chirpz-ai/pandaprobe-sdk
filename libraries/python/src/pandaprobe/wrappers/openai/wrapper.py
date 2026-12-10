@@ -17,7 +17,7 @@ from pandaprobe.wrappers._base import (
     error_llm_span,
     safe_serialize,
 )
-from pandaprobe.wrappers.openai.utils import enter_responses_span, strip_not_given
+from pandaprobe.wrappers.openai.utils import enter_responses_span, normalize_responses_message, strip_not_given
 
 logger = logging.getLogger("pandaprobe")
 
@@ -511,7 +511,9 @@ def _finish_from_response(span_ctx: Any, response: Any) -> None:
     output_items = getattr(response, "output", None) or []
 
     try:
-        message_items = [safe_serialize(item) for item in output_items if _get_field(item, "type") == "message"]
+        message_items = [
+            normalize_responses_message(item) for item in output_items if _get_field(item, "type") == "message"
+        ]
         if message_items:
             span_ctx.set_output({"messages": message_items})
     except Exception as exc:

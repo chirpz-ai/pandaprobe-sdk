@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from pandaprobe.client import get_client
 from pandaprobe.schemas import SpanKind
@@ -92,19 +92,187 @@ def _flatten_system_blocks(system: Any) -> str | Any:
     return safe_serialize(system)
 
 
-def normalize_converse_input(cleaned_kwargs: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
-    """Convert Converse API ``system`` + ``messages`` into the universal schema.
+# Converse uses single-key blocks. Retain the AWS payload under that key.
+_CONVERSE_TYPES = {
+    "document": "input_file",
+    "toolUse": "function_call",
+    "toolResult": "function_call_output",
+    "reasoningContent": "reasoning",
+}
 
-    Hoists the top-level ``system`` argument (a list of blocks) to the front
-    of the messages list as a ``role="system"`` entry, normalises Converse
-    roles, and flattens text-only content blocks into a single string.
-    """
+
+def normalize_converse_content(content: Any, direction: Literal["input", "output"]) -> Any:
+    """Tag Converse blocks for traces while preserving native fields."""
+    data = safe_serialize(content)
+    if isinstance(data, str):
+        return [{"type": "text", "text": data}]
+    if not isinstance(data, list):
+        return data
+
+    parts = []
+    for block in data:
+        if not isinstance(block, dict) or len(block) != 1:
+            parts.append(block)
+            continue
+
+        key = next(iter(block))
+        if key == "text":
+            parts.append({"type": "text", **block})
+        elif key == "image":
+            parts.append({"type": "input_image" if direction == "input" else "image", **block})
+        elif key == "citationsContent":
+            cited = block[key]
+            generated = cited.get("content") if isinstance(cited, dict) else None
+            texts = (
+                [part["text"] for part in generated if isinstance(part, dict) and isinstance(part.get("text"), str)]
+                if isinstance(generated, list)
+                else []
+            )
+            if texts:
+                parts.append({"type": "text", "text": "".join(texts), **block})
+            else:
+                parts.append({"type": key, **block})
+        else:
+            parts.append({"type": _CONVERSE_TYPES.get(key, key), **block})
+    return parts
+
+
+def _assemble_tool_use(chunks: list[Any]) -> dict[str, Any]:
+    tool_use = {key: value for chunk in chunks for key, value in chunk.items()}
+    arguments = [chunk["input"] for chunk in chunks if isinstance(chunk.get("input"), str)]
+    if arguments:
+        raw = "".join(arguments)
+        try:
+            tool_use["input"] = json.loads(raw)
+        except ValueError:
+            tool_use["input"] = raw
+    return tool_use
+
+
+def _assemble_image(chunks: list[Any]) -> dict[str, Any]:
+    image = {key: value for chunk in chunks for key, value in chunk.items()}
+    sources = [source for chunk in chunks if isinstance(source := chunk.get("source"), dict)]
+    if sources:
+        source = {key: value for item in sources for key, value in item.items()}
+        binary = [data for item in sources if isinstance(data := item.get("bytes"), bytes)]
+        if binary:
+            source["bytes"] = b"".join(binary)
+        image["source"] = source
+    return image
+
+
+def _join_adjacent_text(parts: list[Any]) -> list[Any]:
+    result: list[Any] = []
+    text: list[str] = []
+    for part in parts:
+        if isinstance(part, dict) and len(part) == 1 and isinstance(value := part.get("text"), str):
+            text.append(value)
+            continue
+        if text:
+            result.append({"text": "".join(text)})
+            text.clear()
+        result.append(part)
+    if text:
+        result.append({"text": "".join(text)})
+    return result
+
+
+def _merge_citation_location(previous: dict[str, Any], delta: dict[str, Any]) -> dict[str, Any] | None:
+    if not previous or not delta:
+        return previous or delta
+    if previous.keys() != delta.keys():
+        return None
+    kind = next(iter(delta))  # AWS locations are a union.
+    current, fields = previous[kind], delta[kind]
+    if not isinstance(current, dict) or not isinstance(fields, dict):
+        return previous if previous == delta else None
+    if any(key in current and current[key] != value for key, value in fields.items()):
+        return None
+    return {kind: {**current, **fields}}
+
+
+def _assemble_citations(chunks: list[Any]) -> list[dict[str, Any]]:
+    """Merge a block's citation fragments until their source or location changes."""
+    citations: list[dict[str, Any]] = []
+    citation: dict[str, Any] = {}
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        fields = {key: value for key, value in chunk.items() if key != "sourceContent"}
+        previous_location, location = citation.get("location"), fields.get("location")
+        merged_location = (
+            _merge_citation_location(previous_location, location)
+            if isinstance(previous_location, dict) and isinstance(location, dict)
+            else location
+        )
+        location_changed = location is not None and merged_location is None
+        source_changed = any(
+            key in citation and key in fields and citation[key] != fields[key] for key in ("title", "source")
+        )
+        if location_changed or source_changed:
+            citations.append(citation)
+            citation = {}
+        elif merged_location is not None:
+            fields["location"] = merged_location
+        citation.update(fields)
+        source_content = chunk.get("sourceContent")
+        if isinstance(source_content, list):
+            citation.setdefault("sourceContent", []).extend(source_content)
+
+    if citation:
+        citations.append(citation)
+    for citation in citations:
+        if "sourceContent" in citation:
+            citation["sourceContent"] = _join_adjacent_text(citation["sourceContent"])
+    return citations
+
+
+def assemble_converse_stream_content(content_parts: dict[int, dict[str, list[Any]]]) -> list[dict[str, Any]]:
+    """Reassemble AWS start and delta events into Converse message blocks."""
+    content: list[dict[str, Any]] = []
+    for _, parts in sorted(content_parts.items()):
+        for key, chunks in parts.items():
+            if key == "text":
+                if "citation" not in parts:
+                    content.append({"text": "".join(chunks)})
+            elif key == "citation":
+                cited: dict[str, Any] = {"citations": _assemble_citations(chunks)}
+                if "text" in parts:
+                    cited["content"] = [{"text": "".join(parts["text"])}]
+                content.append({"citationsContent": cited})
+            elif key == "reasoningContent":
+                reasoning = {
+                    field: "".join(values)
+                    for field in ("text", "signature")
+                    if (values := [chunk[field] for chunk in chunks if isinstance(chunk.get(field), str)])
+                }
+                if reasoning:
+                    content.append({"reasoningContent": {"reasoningText": reasoning}})
+                redacted = [data for chunk in chunks if isinstance(data := chunk.get("redactedContent"), bytes)]
+                if redacted:
+                    content.append({"reasoningContent": {"redactedContent": b"".join(redacted)}})
+            elif key == "toolUse":
+                content.append({"toolUse": _assemble_tool_use(chunks)})
+            elif key == "toolResult":
+                result = {key: value for chunk in chunks if isinstance(chunk, dict) for key, value in chunk.items()}
+                results = [item for chunk in chunks if isinstance(chunk, list) for item in chunk]
+                if results:
+                    result["content"] = _join_adjacent_text(results)
+                content.append({"toolResult": result})
+            elif key == "image":
+                content.append({"image": _assemble_image(chunks)})
+            else:
+                content.extend({key: chunk} for chunk in chunks)
+    return content
+
+
+def normalize_converse_input(cleaned_kwargs: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """Convert Converse messages and system blocks to tagged arrays."""
     messages: list[dict[str, Any]] = []
 
     system = cleaned_kwargs.get("system")
     if system is not None:
-        flattened = _flatten_system_blocks(system)
-        messages.append({"role": "system", "content": flattened})
+        messages.append({"role": "system", "content": normalize_converse_content(system, "input")})
 
     raw_messages = cleaned_kwargs.get("messages") or []
     if isinstance(raw_messages, list):
@@ -112,7 +280,7 @@ def normalize_converse_input(cleaned_kwargs: dict[str, Any]) -> dict[str, list[d
             if not isinstance(msg, dict):
                 continue
             role = _normalize_role(msg.get("role", "user"))
-            content = _flatten_content_blocks(msg.get("content"))
+            content = normalize_converse_content(msg.get("content"), "input")
             messages.append({"role": role, "content": content})
 
     return {"messages": messages}

@@ -57,15 +57,21 @@ class TestBedrockUtilities:
         )
         assert result == {
             "messages": [
-                {"role": "system", "content": "Be helpful.\nBe concise."},
-                {"role": "user", "content": "Hello"},
-                {"role": "assistant", "content": "Hi!"},
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "Be helpful."},
+                        {"type": "text", "text": "Be concise."},
+                    ],
+                },
+                {"role": "user", "content": [{"type": "text", "text": "Hello"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Hi!"}]},
             ]
         }
 
     def test_normalize_converse_no_system(self):
         result = normalize_converse_input({"messages": [{"role": "user", "content": [{"text": "Hi"}]}]})
-        assert result == {"messages": [{"role": "user", "content": "Hi"}]}
+        assert result == {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]}
 
     def test_normalize_converse_role_mapping(self):
         """The Converse 'model' role (rare) must be normalized to 'assistant'."""
@@ -94,8 +100,10 @@ class TestBedrockUtilities:
                 ]
             }
         )
-        assert isinstance(result["messages"][0]["content"], list)
-        assert result["messages"][0]["content"][0] == {"text": "Look at this image:"}
+        assert result["messages"][0]["content"] == [
+            {"type": "text", "text": "Look at this image:"},
+            {"type": "input_image", "image": {"format": "png", "source": {"bytes": "b'...'"}}},
+        ]
 
     def test_extract_bedrock_params_flattens_inference_config(self):
         params = extract_bedrock_params(
@@ -224,19 +232,36 @@ def _make_mock_bedrock_client(*, converse_return: dict | None = None):
 class TestConverseBlocking:
     @respx.mock
     def test_sync_converse(self):
-        respx.post("http://testserver/traces").mock(return_value=httpx.Response(202, json={}))
-        client, converse_fn, *_ = _make_mock_bedrock_client()
+        route = respx.post("http://testserver/traces").mock(return_value=httpx.Response(202, json={}))
+        native = _make_converse_response()
+        image = {"format": "png", "source": {"s3Location": {"uri": "s3://example/image.png"}}}
+        reasoning = {"reasoningText": {"text": "Consider the image.", "signature": "proof"}}
+        cited = {"content": [{"text": "The source agrees."}], "citations": [{"title": "Source"}]}
+        native["output"]["message"]["content"].extend(
+            [{"image": image}, {"reasoningContent": reasoning}, {"citationsContent": cited}]
+        )
+        client, converse_fn, *_ = _make_mock_bedrock_client(converse_return=native)
         wrap_bedrock(client)
 
-        response = client.converse(
-            modelId="anthropic.claude-3-5-haiku-20241022-v1:0",
-            system=[{"text": "Be helpful."}],
-            messages=[{"role": "user", "content": [{"text": "Hi"}]}],
-            inferenceConfig={"temperature": 0.5, "maxTokens": 100},
-        )
+        with pandaprobe.start_trace("converse-normalization"):
+            response = client.converse(
+                modelId="anthropic.claude-3-5-haiku-20241022-v1:0",
+                system=[{"text": "Be helpful."}],
+                messages=[{"role": "user", "content": [{"text": "Hi"}]}],
+                inferenceConfig={"temperature": 0.5, "maxTokens": 100},
+            )
 
         converse_fn.assert_called_once()
-        assert response["output"]["message"]["content"][0]["text"] == "Hello from Claude!"
+        assert response is native
+        assert response["output"]["message"]["content"][0] == {"text": "Hello from Claude!"}
+        pandaprobe.flush()
+        trace = json.loads(route.calls.last.request.content)
+        assert trace["spans"][0]["output"]["messages"][0]["content"] == [
+            {"type": "text", "text": "Hello from Claude!"},
+            {"type": "image", "image": image},
+            {"type": "reasoning", "reasoningContent": reasoning},
+            {"type": "text", "text": "The source agrees.", "citationsContent": cited},
+        ]
 
     @respx.mock
     def test_returns_same_instance(self):
@@ -510,7 +535,7 @@ class TestInvokeModelBlockingFinalizeDefensiveness:
 class TestConverseExtraEvents:
     @respx.mock
     def test_streaming_reasoning_extracted_to_metadata(self):
-        respx.post("http://testserver/traces").mock(return_value=httpx.Response(202, json={}))
+        route = respx.post("http://testserver/traces").mock(return_value=httpx.Response(202, json={}))
 
         events = [
             {"messageStart": {"role": "assistant"}},
@@ -523,11 +548,119 @@ class TestConverseExtraEvents:
         converse_stream_fn.return_value = {"stream": iter(events)}
         wrap_bedrock(client)
 
-        resp = client.converse_stream(
-            modelId="anthropic.claude-3-5-haiku-20241022-v1:0",
-            messages=[{"role": "user", "content": [{"text": "Hi"}]}],
-        )
-        list(resp["stream"])
+        with pandaprobe.start_trace("converse-stream-normalization"):
+            resp = client.converse_stream(
+                modelId="anthropic.claude-3-5-haiku-20241022-v1:0",
+                messages=[{"role": "user", "content": [{"text": "Hi"}]}],
+            )
+            assert list(resp["stream"]) == events
+        pandaprobe.flush()
+        trace = json.loads(route.calls.last.request.content)
+        assert trace["spans"][0]["output"]["messages"][0]["content"] == [
+            {"type": "reasoning", "reasoningContent": {"reasoningText": {"text": "Thinking..."}}},
+            {"type": "text", "text": "Answer"},
+        ]
+        assert trace["spans"][0]["metadata"]["reasoning_summary"] == "Thinking..."
+
+    @respx.mock
+    def test_streaming_preserves_content_blocks(self):
+        route = respx.post("http://testserver/traces").mock(return_value=httpx.Response(202, json={}))
+
+        def start(index, **block):
+            return {"contentBlockStart": {"contentBlockIndex": index, "start": block}}
+
+        def delta(index, **block):
+            return {"contentBlockDelta": {"contentBlockIndex": index, "delta": block}}
+
+        image_bytes = b"\x89PNG"
+        redacted_bytes = b"\x00\xff"
+        citation = {
+            "title": "Source",
+            "source": "source-1",
+            "location": {"documentChar": {"documentIndex": 0, "start": 10, "end": 24}},
+            "sourceContent": [{"text": "Evidence here."}],
+        }
+        second_citation = {
+            "title": "Source",
+            "source": "source-1",
+            "location": {"documentChar": {"documentIndex": 0, "start": 30, "end": 36}},
+            "sourceContent": [{"text": "More."}],
+        }
+        third_citation = {"title": "Another source", "source": "source-2", "sourceContent": [{"text": "Other."}]}
+        events = [
+            {"messageStart": {"role": "assistant"}},
+            delta(0, reasoningContent={"text": "Think"}),
+            delta(0, reasoningContent={"text": " it through."}),
+            delta(0, reasoningContent={"signature": "signed"}),
+            delta(1, reasoningContent={"redactedContent": redacted_bytes[:1]}),
+            delta(1, reasoningContent={"redactedContent": redacted_bytes[1:]}),
+            delta(2, text="The "),
+            delta(2, citation={"title": "Source", "location": {"documentChar": {"documentIndex": 0, "start": 10}}}),
+            delta(2, citation={"sourceContent": [{"text": "Evidence "}]}),
+            delta(
+                2,
+                citation={
+                    "source": "source-1",
+                    "location": {"documentChar": {"end": 24}},
+                    "sourceContent": [{"text": "here."}],
+                },
+            ),
+            delta(2, citation=second_citation),
+            delta(2, citation=third_citation),
+            delta(2, text="answer."),
+            start(3, toolUse={"toolUseId": "call-1", "name": "lookup"}),
+            delta(3, toolUse={"input": '{"id":'}),
+            delta(3, toolUse={"input": "7}"}),
+            start(4, toolResult={"toolUseId": "call-1", "status": "error", "type": "server_tool_result"}),
+            delta(4, toolResult=[{"text": "Fai"}, {"text": "led"}]),
+            delta(4, toolResult=[{"text": "."}, {"json": {"detail": "not found"}}, {"text": "Check"}]),
+            delta(4, toolResult=[{"text": " ID."}]),
+            start(5, image={"format": "png"}),
+            delta(5, image={"source": {"bytes": image_bytes[:2]}}),
+            delta(5, image={"source": {"bytes": image_bytes[2:]}}),
+            start(6, toolUse={"toolUseId": "call-2", "name": "lookup"}),
+            delta(6, toolUse={"input": '{"id":'}),
+        ]
+        client, _, converse_stream_fn, *_ = _make_mock_bedrock_client()
+        converse_stream_fn.return_value = {"stream": iter(events)}
+        wrap_bedrock(client)
+
+        with pandaprobe.start_trace("converse-stream-blocks"):
+            output = client.converse_stream(
+                modelId="test-model", messages=[{"role": "user", "content": [{"text": "Hi"}]}]
+            )
+            assert all(actual is original for actual, original in zip(output["stream"], events, strict=True))
+        pandaprobe.flush()
+        trace = json.loads(route.calls.last.request.content)
+        content = trace["spans"][0]["output"]["messages"][0]["content"]
+        assert content == [
+            {
+                "type": "reasoning",
+                "reasoningContent": {"reasoningText": {"text": "Think it through.", "signature": "signed"}},
+            },
+            {"type": "reasoning", "reasoningContent": {"redactedContent": repr(redacted_bytes)}},
+            {
+                "type": "text",
+                "text": "The answer.",
+                "citationsContent": {
+                    "content": [{"text": "The answer."}],
+                    "citations": [citation, second_citation, third_citation],
+                },
+            },
+            {"type": "function_call", "toolUse": {"toolUseId": "call-1", "name": "lookup", "input": {"id": 7}}},
+            {
+                "type": "function_call_output",
+                "toolResult": {
+                    "toolUseId": "call-1",
+                    "status": "error",
+                    "type": "server_tool_result",
+                    "content": [{"text": "Failed."}, {"json": {"detail": "not found"}}, {"text": "Check ID."}],
+                },
+            },
+            {"type": "image", "image": {"format": "png", "source": {"bytes": repr(image_bytes)}}},
+            {"type": "function_call", "toolUse": {"toolUseId": "call-2", "name": "lookup", "input": '{"id":'}},
+        ]
+        assert trace["spans"][0]["metadata"]["reasoning_summary"] == "Think it through."
 
     @respx.mock
     def test_converse_stream_error_propagates(self):
@@ -1016,11 +1149,13 @@ class TestSchemaCompliance:
 
         assert calls["input"] == {
             "messages": [
-                {"role": "system", "content": "Be terse."},
-                {"role": "user", "content": "Bonjour"},
+                {"role": "system", "content": [{"type": "text", "text": "Be terse."}]},
+                {"role": "user", "content": [{"type": "text", "text": "Bonjour"}]},
             ]
         }
-        assert calls["output"] == {"messages": [{"role": "assistant", "content": "Hello from Claude!"}]}
+        assert calls["output"] == {
+            "messages": [{"role": "assistant", "content": [{"type": "text", "text": "Hello from Claude!"}]}]
+        }
         assert calls["model"] == "anthropic.claude-3-5-haiku-20241022-v1:0"
         assert calls["usage"] == {
             "prompt_tokens": 12,

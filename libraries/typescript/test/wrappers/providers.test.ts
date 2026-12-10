@@ -115,9 +115,11 @@ describe("wrapBedrock", () => {
         this.input = input;
       }
     }
+    const image = { format: "png", source: { s3Location: { uri: "s3://example/image.png" } } };
+    const reasoningContent = { reasoningText: { text: "Think about the prompt.", signature: "proof" } };
     const client: any = {
       send: async () => ({
-        output: { message: { role: "assistant", content: [{ text: "hi from bedrock" }] } },
+        output: { message: { role: "assistant", content: [{ text: "hi from bedrock" }, { reasoningContent }] } },
         usage: { inputTokens: 12, outputTokens: 5, totalTokens: 17 },
       }),
     };
@@ -126,7 +128,7 @@ describe("wrapBedrock", () => {
       new ConverseCommand({
         modelId: "anthropic.claude-3-5-sonnet",
         system: [{ text: "Be concise." }],
-        messages: [{ role: "user", content: [{ text: "hello" }] }],
+        messages: [{ role: "user", content: [{ text: "hello" }, { image }] }],
         inferenceConfig: { temperature: 0.7, maxTokens: 256 },
       }),
     );
@@ -136,11 +138,27 @@ describe("wrapBedrock", () => {
     expect(span.model).toBe("anthropic.claude-3-5-sonnet");
     expect(span.input).toEqual({
       messages: [
-        { role: "system", content: "Be concise." },
-        { role: "user", content: "hello" },
+        { role: "system", content: [{ type: "text", text: "Be concise." }] },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "hello" },
+            { type: "input_image", image },
+          ],
+        },
       ],
     });
-    expect(span.output).toEqual({ messages: [{ role: "assistant", content: "hi from bedrock" }] });
+    expect(span.output).toEqual({
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "hi from bedrock" },
+            { type: "reasoning", reasoningContent },
+          ],
+        },
+      ],
+    });
     expect(span.token_usage).toEqual({ prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 });
     expect(span.model_parameters).toEqual({ temperature: 0.7, maxTokens: 256 });
   });
@@ -152,10 +170,53 @@ describe("wrapBedrock", () => {
         this.input = input;
       }
     }
+    const start = (contentBlockIndex: number, start: unknown) => ({ contentBlockStart: { contentBlockIndex, start } });
+    const delta = (contentBlockIndex: number, delta: unknown) => ({ contentBlockDelta: { contentBlockIndex, delta } });
+    const citation = {
+      title: "Source",
+      source: "source-1",
+      location: { documentChar: { documentIndex: 0, start: 10, end: 24 } },
+      sourceContent: [{ text: "Evidence here." }],
+    };
+    const secondCitation = {
+      title: "Source",
+      source: "source-1",
+      location: { documentChar: { documentIndex: 0, start: 30, end: 36 } },
+      sourceContent: [{ text: "More." }],
+    };
+    const thirdCitation = { title: "Another source", source: "source-2", sourceContent: [{ text: "Other." }] };
+    const events = [
+      delta(0, { reasoningContent: { text: "Think." } }),
+      delta(0, { reasoningContent: { signature: "signed" } }),
+      delta(1, { reasoningContent: { redactedContent: Uint8Array.of(0, 255) } }),
+      delta(1, { reasoningContent: { redactedContent: Uint8Array.of(2) } }),
+      delta(2, { text: "Hel" }),
+      delta(2, { citation: { title: "Source", location: { documentChar: { documentIndex: 0, start: 10 } } } }),
+      delta(2, { citation: { sourceContent: [{ text: "Evidence " }] } }),
+      delta(2, {
+        citation: {
+          source: "source-1",
+          location: { documentChar: { end: 24 } },
+          sourceContent: [{ text: "here." }],
+        },
+      }),
+      delta(2, { citation: secondCitation }),
+      delta(2, { citation: thirdCitation }),
+      delta(2, { text: "lo" }),
+      start(3, { toolUse: { toolUseId: "call-1", name: "lookup" } }),
+      delta(3, { toolUse: { input: '{"id":' } }),
+      delta(3, { toolUse: { input: "7}" } }),
+      start(4, { toolResult: { toolUseId: "call-1", status: "error" } }),
+      delta(4, { toolResult: [{ text: "Fai" }, { text: "led" }] }),
+      delta(4, { toolResult: [{ text: "." }, { json: { detail: "not found" } }, { text: "Check" }] }),
+      delta(4, { toolResult: [{ text: " ID." }] }),
+      start(5, { image: { format: "png" } }),
+      delta(5, { image: { source: { bytes: Uint8Array.of(137, 80) } } }),
+      delta(5, { image: { source: { bytes: Uint8Array.of(78, 71) } } }),
+      { metadata: { usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 } } },
+    ];
     async function* stream() {
-      yield { contentBlockDelta: { delta: { text: "Hel" } } };
-      yield { contentBlockDelta: { delta: { text: "lo" } } };
-      yield { metadata: { usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 } } };
+      yield* events;
     }
     const client: any = {
       send: async () => ({ stream: stream() }),
@@ -167,13 +228,44 @@ describe("wrapBedrock", () => {
         messages: [{ role: "user", content: [{ text: "hi" }] }],
       }),
     );
-    for await (const _ of res.stream) {
-      // consume
+    const received = [];
+    for await (const event of res.stream) {
+      received.push(event);
+    }
+    expect(received).toHaveLength(events.length);
+    for (const [index, event] of received.entries()) {
+      expect(event).toBe(events[index]);
     }
     await flush();
 
     const span = llmSpan();
-    expect(span.output).toEqual({ messages: [{ role: "assistant", content: "Hello" }] });
+    expect(span.output).toEqual({
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "reasoning", reasoningContent: { reasoningText: { text: "Think.", signature: "signed" } } },
+            { type: "reasoning", reasoningContent: { redactedContent: { 0: 0, 1: 255, 2: 2 } } },
+            {
+              type: "text",
+              text: "Hello",
+              citationsContent: { content: [{ text: "Hello" }], citations: [citation, secondCitation, thirdCitation] },
+            },
+            { type: "function_call", toolUse: { toolUseId: "call-1", name: "lookup", input: { id: 7 } } },
+            {
+              type: "function_call_output",
+              toolResult: {
+                toolUseId: "call-1",
+                status: "error",
+                content: [{ text: "Failed." }, { json: { detail: "not found" } }, { text: "Check ID." }],
+              },
+            },
+            { type: "image", image: { format: "png", source: { bytes: { 0: 137, 1: 80, 2: 78, 3: 71 } } } },
+          ],
+        },
+      ],
+    });
+    expect(span.metadata).toMatchObject({ reasoning_summary: "Think." });
     expect(span.token_usage).toEqual({ prompt_tokens: 2, completion_tokens: 1, total_tokens: 3 });
   });
 });
