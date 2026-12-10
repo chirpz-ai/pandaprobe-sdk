@@ -126,13 +126,23 @@ describe("wrapOpenAI — chat.completions", () => {
 });
 
 describe("wrapOpenAI — responses API", () => {
-  it("extracts message output and creates tool child spans", async () => {
+  it("normalizes message arrays and creates tool child spans", async () => {
+    const image = { type: "input_image", image_url: "https://example.com/photo.png", detail: "low" };
+    const output = {
+      type: "message",
+      role: "assistant",
+      phase: "final_answer",
+      content: [
+        { type: "output_text", text: "done", annotations: [], logprobs: [] },
+        { type: "refusal", refusal: "Additional detail is unavailable." },
+      ],
+    };
     const client: any = {
       responses: {
         create: async () => ({
           model: "gpt-4.1",
           output: [
-            { type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] },
+            output,
             { type: "web_search_call", status: "completed" },
             { type: "function_call", name: "get_weather", arguments: '{"city":"SF"}' },
           ],
@@ -141,11 +151,24 @@ describe("wrapOpenAI — responses API", () => {
       },
     };
     wrapOpenAI(client);
-    await client.responses.create({ model: "gpt-4.1", input: "weather?" });
+    await client.responses.create({
+      model: "gpt-4.1",
+      input: [
+        { role: "user", content: "weather?" },
+        { role: "user", content: [image] },
+      ],
+    });
     await flush();
 
     const spans = lastTrace().spans as Array<Record<string, unknown>>;
     const llm = spans.find((s) => s.kind === "LLM")!;
+    expect(llm.input).toEqual({
+      messages: [
+        { role: "user", content: [{ type: "input_text", text: "weather?" }] },
+        { role: "user", content: [image] },
+      ],
+    });
+    expect(llm.output).toEqual({ messages: [output] });
     expect(llm.token_usage).toEqual({ prompt_tokens: 10, completion_tokens: 4 });
     const tools = spans.filter((s) => s.kind === "TOOL");
     expect(tools.map((t) => t.name).sort()).toEqual(["function_call:get_weather", "web_search"]);
