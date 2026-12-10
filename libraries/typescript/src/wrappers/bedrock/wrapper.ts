@@ -2,7 +2,13 @@
 
 import type { SpanContext } from "../../tracing/span.js";
 import { closeLlmSpan, errorLlmSpan, safeSerialize, setSpanUsage, wrapAsyncStream } from "../base.js";
-import { decodeBody, enterBedrockSpan, mapConverseUsage, mapInvokeModelUsage } from "./utils.js";
+import {
+  decodeBody,
+  enterBedrockSpan,
+  mapConverseUsage,
+  mapInvokeModelUsage,
+  normalizeConverseContent,
+} from "./utils.js";
 
 type Any = any;
 
@@ -81,23 +87,13 @@ export function wrapBedrock<T>(client: T): T {
 // Converse — blocking
 // ---------------------------------------------------------------------------
 
-function splitConverseContent(content: Any): { textParts: string[]; reasoningParts: string[] } {
-  const textParts: string[] = [];
-  const reasoningParts: string[] = [];
+function converseReasoning(content: Any): string[] {
   if (!Array.isArray(content)) {
-    return { textParts, reasoningParts };
+    return [];
   }
-  for (const block of content) {
-    if (!block || typeof block !== "object") {
-      continue;
-    }
-    if (typeof block.text === "string") {
-      textParts.push(block.text);
-    } else if (block.reasoningContent?.reasoningText?.text) {
-      reasoningParts.push(block.reasoningContent.reasoningText.text);
-    }
-  }
-  return { textParts, reasoningParts };
+  return content
+    .map((block) => block?.reasoningContent?.reasoningText?.text)
+    .filter((text): text is string => typeof text === "string" && text.length > 0);
 }
 
 function finishConverseSpan(span: SpanContext | null, response: Any, modelId?: string): void {
@@ -107,11 +103,12 @@ function finishConverseSpan(span: SpanContext | null, response: Any, modelId?: s
   try {
     const message = response?.output?.message;
     if (message && typeof message === "object") {
-      const { textParts, reasoningParts } = splitConverseContent(message.content);
-      if (textParts.length > 0) {
-        span.setOutput({ messages: [{ role: "assistant", content: textParts.join("") }] });
-      } else {
-        span.setOutput({ messages: [safeSerialize(message)] });
+      const reasoningParts = converseReasoning(message.content);
+      const serialized = safeSerialize(message);
+      if (serialized && typeof serialized === "object") {
+        span.setOutput({
+          messages: [{ ...serialized, content: normalizeConverseContent(message.content, "output_text") }],
+        });
       }
       if (reasoningParts.length > 0) {
         span.setMetadata({ reasoning_summary: reasoningParts.join("\n\n") });
@@ -137,16 +134,25 @@ function wrapConverseStreamResponse(response: Any, span: SpanContext | null, mod
     return response;
   }
   const inner = response.stream as AsyncIterable<Any>;
-  const textParts: string[] = [];
-  const reasoningParts: string[] = [];
+  const contentParts = new Map<number, Map<"text" | "reasoningContent", string[]>>();
   let usage: Record<string, number> | null = null;
 
   const reduce = (s: SpanContext): void => {
-    if (textParts.length > 0) {
-      s.setOutput({ messages: [{ role: "assistant", content: textParts.join("") }] });
+    const content = Array.from(contentParts.entries())
+      .sort(([a], [b]) => a - b)
+      .flatMap(([, parts]) =>
+        Array.from(parts, ([key, chunks]) =>
+          key === "text"
+            ? { text: chunks.join("") }
+            : { reasoningContent: { reasoningText: { text: chunks.join("") } } },
+        ),
+      );
+    if (content.length > 0) {
+      s.setOutput({ messages: [{ role: "assistant", content: normalizeConverseContent(content, "output_text") }] });
     }
-    if (reasoningParts.length > 0) {
-      s.setMetadata({ reasoning_summary: reasoningParts.join("\n\n") });
+    const reasoning = converseReasoning(content);
+    if (reasoning.length > 0) {
+      s.setMetadata({ reasoning_summary: reasoning.join("\n\n") });
     }
     if (modelId) {
       s.setModel(modelId);
@@ -157,14 +163,21 @@ function wrapConverseStreamResponse(response: Any, span: SpanContext | null, mod
 
   async function* tap(): AsyncGenerator<Any> {
     for await (const event of inner) {
-      const delta = event?.contentBlockDelta?.delta;
+      const block = event?.contentBlockDelta;
+      const delta = block?.delta;
       if (delta) {
-        if (typeof delta.text === "string" && delta.text) {
-          textParts.push(delta.text);
-        }
-        const rtext = delta.reasoningContent?.text;
-        if (typeof rtext === "string" && rtext) {
-          reasoningParts.push(rtext);
+        const index = typeof block.contentBlockIndex === "number" ? block.contentBlockIndex : 0;
+        const parts = contentParts.get(index) ?? new Map<"text" | "reasoningContent", string[]>();
+        contentParts.set(index, parts);
+        for (const [key, text] of [
+          ["text", delta.text],
+          ["reasoningContent", delta.reasoningContent?.text],
+        ] as const) {
+          if (typeof text === "string" && text) {
+            const chunks = parts.get(key) ?? [];
+            chunks.push(text);
+            parts.set(key, chunks);
+          }
         }
       }
       if (event?.metadata?.usage) {
