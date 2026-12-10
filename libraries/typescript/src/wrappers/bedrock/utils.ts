@@ -55,12 +55,56 @@ function flattenSystemBlocks(system: Any): Any {
   return textOnly.join("\n");
 }
 
+// Converse uses single-key blocks. Retain the AWS payload under that key.
+const CONVERSE_TYPES: ReadonlyMap<string, string> = new Map([
+  ["document", "input_file"],
+  ["toolUse", "function_call"],
+  ["toolResult", "function_call_output"],
+  ["reasoningContent", "reasoning"],
+]);
+
+/** Tag Converse blocks with OpenAI-style types while preserving native fields. */
+export function normalizeConverseContent(content: unknown, textType: "input_text" | "output_text"): unknown {
+  const data = safeSerialize(content);
+  if (typeof data === "string") {
+    return [{ type: textType, text: data }];
+  }
+  if (!Array.isArray(data)) {
+    return data;
+  }
+
+  return data.map((block) => {
+    if (!block || typeof block !== "object" || Array.isArray(block)) {
+      return block;
+    }
+    const [key, extraKey] = Object.keys(block);
+    if (key === undefined || extraKey !== undefined) {
+      return block;
+    }
+    if (key === "text") {
+      return { type: textType, ...block };
+    }
+    if (key === "image") {
+      return { type: textType === "input_text" ? "input_image" : "image", ...block };
+    }
+    if (key === "citationsContent" && Array.isArray(block.citationsContent?.content)) {
+      const texts = block.citationsContent.content
+        .map((part: Any) => part?.text)
+        .filter((text: unknown): text is string => typeof text === "string");
+      if (texts.length > 0) {
+        return { type: textType, text: texts.join(""), ...block };
+      }
+    }
+    return { type: CONVERSE_TYPES.get(key) ?? key, ...block };
+  });
+}
+
 /** Convert Converse API `system` + `messages` into the universal schema. */
 export function normalizeConverseInput(input: Record<string, unknown>): { messages: unknown[] } {
   const messages: unknown[] = [];
   const system = (input as Any).system;
   if (system != null) {
-    messages.push({ role: "system", content: flattenSystemBlocks(system) });
+    messages.push({ role: "system", content: normalizeConverseContent(system, "input_text") });
   }
   const raw = (input as Any).messages;
   if (Array.isArray(raw)) {
@@ -68,7 +112,10 @@ export function normalizeConverseInput(input: Record<string, unknown>): { messag
       if (!msg || typeof msg !== "object") {
         continue;
       }
-      messages.push({ role: normalizeRole(msg.role ?? "user"), content: flattenContentBlocks(msg.content) });
+      messages.push({
+        role: normalizeRole(msg.role ?? "user"),
+        content: normalizeConverseContent(msg.content, "input_text"),
+      });
     }
   }
   return { messages };
