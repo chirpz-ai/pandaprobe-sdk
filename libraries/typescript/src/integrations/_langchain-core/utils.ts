@@ -1,5 +1,6 @@
 /** Helper utilities shared by every LangChain-core-based integration. */
 
+import { normalizeTextBlocks } from "../../validation.js";
 import { SAFE_MODEL_PARAM_KEYS, configToDict } from "../base.js";
 
 type Any = any;
@@ -26,7 +27,7 @@ export function normalizeContentBlocks(content: Any): Any {
   if (!Array.isArray(content)) {
     return content;
   }
-  const filtered = content.filter((block) => !(isObject(block) && block.type === "thinking"));
+  const filtered = normalizeTextBlocks(content).filter((block) => !(isObject(block) && block.type === "thinking"));
   if (filtered.length === 0) {
     return content;
   }
@@ -140,7 +141,7 @@ export function extractName(serialized: Any, fallback = "unknown"): string {
 }
 
 /** Detect a LangChain message object (BaseMessage instance). */
-function asLangChainMessage(value: Any): { role: string; content: unknown } | null {
+function asLangChainMessage(value: Any): { role: string; content: unknown; refusal?: string } | null {
   if (!isObject(value)) {
     return null;
   }
@@ -154,7 +155,10 @@ function asLangChainMessage(value: Any): { role: string; content: unknown } | nu
   }
   type = type ?? value.type ?? value.role;
   if (type && "content" in value) {
-    return { role: normalizeRole(String(type)), content: value.content };
+    const role = normalizeRole(String(type));
+    const refusal = value.refusal ?? value.additional_kwargs?.refusal ?? value.additionalKwargs?.refusal;
+    const message = { role, content: value.content };
+    return role === "assistant" && typeof refusal === "string" ? { ...message, refusal } : message;
   }
   return null;
 }
@@ -176,7 +180,7 @@ export function safeOutput(value: Any): Any {
   }
   const lcMessage = asLangChainMessage(value);
   if (lcMessage) {
-    return { role: lcMessage.role, content: normalizeContentBlocks(lcMessage.content) };
+    return { ...lcMessage, content: normalizeContentBlocks(lcMessage.content) };
   }
   if (value.pageContent !== undefined) {
     return { page_content: value.pageContent, metadata: value.metadata ?? {} };
