@@ -138,11 +138,11 @@ describe("wrapBedrock", () => {
     expect(span.model).toBe("anthropic.claude-3-5-sonnet");
     expect(span.input).toEqual({
       messages: [
-        { role: "system", content: [{ type: "input_text", text: "Be concise." }] },
+        { role: "system", content: [{ type: "text", text: "Be concise." }] },
         {
           role: "user",
           content: [
-            { type: "input_text", text: "hello" },
+            { type: "text", text: "hello" },
             { type: "input_image", image },
           ],
         },
@@ -153,7 +153,7 @@ describe("wrapBedrock", () => {
         {
           role: "assistant",
           content: [
-            { type: "output_text", text: "hi from bedrock" },
+            { type: "text", text: "hi from bedrock" },
             { type: "reasoning", reasoningContent },
           ],
         },
@@ -170,11 +170,30 @@ describe("wrapBedrock", () => {
         this.input = input;
       }
     }
+    const start = (contentBlockIndex: number, start: unknown) => ({ contentBlockStart: { contentBlockIndex, start } });
+    const delta = (contentBlockIndex: number, delta: unknown) => ({ contentBlockDelta: { contentBlockIndex, delta } });
+    const citation = { title: "Source", sourceContent: [{ text: "Evidence" }] };
+    const events = [
+      delta(0, { reasoningContent: { text: "Think." } }),
+      delta(0, { reasoningContent: { signature: "signed" } }),
+      delta(1, { reasoningContent: { redactedContent: Uint8Array.of(0, 255) } }),
+      delta(1, { reasoningContent: { redactedContent: Uint8Array.of(2) } }),
+      delta(2, { text: "Hel" }),
+      delta(2, { citation }),
+      delta(2, { text: "lo" }),
+      start(3, { toolUse: { toolUseId: "call-1", name: "lookup" } }),
+      delta(3, { toolUse: { input: '{"id":' } }),
+      delta(3, { toolUse: { input: "7}" } }),
+      start(4, { toolResult: { toolUseId: "call-1", status: "error" } }),
+      delta(4, { toolResult: [{ text: "Failed." }] }),
+      delta(4, { toolResult: [{ json: { detail: "not found" } }] }),
+      start(5, { image: { format: "png" } }),
+      delta(5, { image: { source: { bytes: Uint8Array.of(137, 80) } } }),
+      delta(5, { image: { source: { bytes: Uint8Array.of(78, 71) } } }),
+      { metadata: { usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 } } },
+    ];
     async function* stream() {
-      yield { contentBlockDelta: { contentBlockIndex: 0, delta: { reasoningContent: { text: "Think." } } } };
-      yield { contentBlockDelta: { contentBlockIndex: 1, delta: { text: "Hel" } } };
-      yield { contentBlockDelta: { contentBlockIndex: 1, delta: { text: "lo" } } };
-      yield { metadata: { usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 } } };
+      yield* events;
     }
     const client: any = {
       send: async () => ({ stream: stream() }),
@@ -186,8 +205,13 @@ describe("wrapBedrock", () => {
         messages: [{ role: "user", content: [{ text: "hi" }] }],
       }),
     );
-    for await (const _ of res.stream) {
-      // consume
+    const received = [];
+    for await (const event of res.stream) {
+      received.push(event);
+    }
+    expect(received).toHaveLength(events.length);
+    for (const [index, event] of received.entries()) {
+      expect(event).toBe(events[index]);
     }
     await flush();
 
@@ -197,8 +221,23 @@ describe("wrapBedrock", () => {
         {
           role: "assistant",
           content: [
-            { type: "reasoning", reasoningContent: { reasoningText: { text: "Think." } } },
-            { type: "output_text", text: "Hello" },
+            { type: "reasoning", reasoningContent: { reasoningText: { text: "Think.", signature: "signed" } } },
+            { type: "reasoning", reasoningContent: { redactedContent: { 0: 0, 1: 255, 2: 2 } } },
+            {
+              type: "text",
+              text: "Hello",
+              citationsContent: { content: [{ text: "Hello" }], citations: [citation] },
+            },
+            { type: "function_call", toolUse: { toolUseId: "call-1", name: "lookup", input: { id: 7 } } },
+            {
+              type: "function_call_output",
+              toolResult: {
+                toolUseId: "call-1",
+                status: "error",
+                content: [{ text: "Failed." }, { json: { detail: "not found" } }],
+              },
+            },
+            { type: "image", image: { format: "png", source: { bytes: { 0: 137, 1: 80, 2: 78, 3: 71 } } } },
           ],
         },
       ],
