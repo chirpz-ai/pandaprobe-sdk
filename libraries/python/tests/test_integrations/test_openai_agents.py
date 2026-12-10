@@ -186,7 +186,8 @@ class TestCollapseContent:
 
     def test_mixed_types_not_collapsed(self):
         items = [{"type": "output_text", "text": "Hi"}, {"type": "function_call", "name": "f"}]
-        assert isinstance(collapse_content(items), list)
+        assert collapse_content(items) == [{"type": "text", "text": "Hi"}, items[1]]
+        assert items[0]["type"] == "output_text"
 
     def test_string_passthrough(self):
         assert collapse_content("hello") == "hello"
@@ -212,7 +213,7 @@ class TestNormalizeResponseInput:
     def test_list_input_with_message(self):
         span_data = _make_response_span_data(
             response=_make_response(),
-            input_data=[{"type": "message", "role": "user", "content": [{"type": "output_text", "text": "Hi"}]}],
+            input_data=[{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hi"}]}],
         )
         result = normalize_response_input(span_data)
         assert len(result["messages"]) == 1
@@ -257,6 +258,16 @@ class TestNormalizeResponseOutput:
         span_data = _make_response_span_data(response=response)
         result = normalize_response_output(span_data)
         assert result == {"messages": [{"role": "assistant", "content": "Hello!"}]}
+
+    def test_message_output_with_text_and_refusal(self):
+        text = {"type": "output_text", "text": "Hello!", "annotations": []}
+        refusal = {"type": "refusal", "refusal": "I cannot share the report."}
+        response = _make_response(output=[{"type": "message", "role": "assistant", "content": [text, refusal]}])
+        span_data = _make_response_span_data(response=response)
+
+        assert normalize_response_output(span_data) == {
+            "messages": [{"role": "assistant", "content": [{**text, "type": "text"}, refusal]}]
+        }
 
     def test_function_call_output(self):
         response = _make_response(
@@ -317,6 +328,11 @@ class TestNormalizeGenerationOutput:
         span_data = _make_generation_span_data(output_data=[{"role": "assistant", "content": "Response"}])
         result = normalize_generation_output(span_data)
         assert result == {"messages": [{"role": "assistant", "content": "Response"}]}
+
+    def test_message_refusal(self):
+        message = {"role": "assistant", "content": None, "refusal": "I cannot share the report."}
+        span_data = _make_generation_span_data(output_data=[message])
+        assert normalize_generation_output(span_data) == {"messages": [message]}
 
     def test_string_output(self):
         span_data = _make_generation_span_data(output_data="Response text")
