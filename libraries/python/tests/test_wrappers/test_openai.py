@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextvars import Context
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -166,6 +167,31 @@ class TestStreamingWrapper:
 
         chunks = list(stream)
         assert len(chunks) == 2
+
+    @pytest.mark.parametrize("content", [None, "The document is private."])
+    def test_sync_streaming_records_refusal_fragments(self, content, monkeypatch):
+        traces = []
+        monkeypatch.setattr(pandaprobe.get_client(), "log_trace", traces.append)
+        mock_client, create_fn = _make_mock_openai_client()
+        chunks = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content, refusal="I cannot "))]),
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(refusal="share that."))]),
+        ]
+        create_fn.return_value = iter(chunks)
+        wrap_openai(mock_client)
+
+        context = Context()
+        stream = context.run(
+            mock_client.chat.completions.create,
+            model="gpt-4",
+            messages=[{"role": "user", "content": "Send the document."}],
+            stream=True,
+        )
+        assert context.run(list, stream) == chunks
+
+        (trace,) = traces
+        expected = {"messages": [{"role": "assistant", "content": content, "refusal": "I cannot share that."}]}
+        assert trace.spans[0].output == trace.output == expected
 
 
 # ---------------------------------------------------------------------------
