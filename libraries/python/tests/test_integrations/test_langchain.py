@@ -9,6 +9,7 @@ LangChain entry point.
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -104,6 +105,26 @@ class TestCallbackHandler:
 
         pandaprobe.get_client().flush(timeout=5.0)
         assert route.call_count >= 1
+
+    @respx.mock
+    def test_trace_normalizes_native_openai_text_blocks(self):
+        route = respx.post("http://testserver/traces").mock(return_value=httpx.Response(202, json={}))
+        handler = LangChainCallbackHandler()
+        root_id = uuid4()
+        prompt = {"type": "input_text", "text": "Describe the image."}
+        image = {"type": "input_image", "image_url": "https://example.com/photo.png"}
+        answer = {"type": "output_text", "text": "It shows a person.", "annotations": []}
+        refusal = {"type": "refusal", "refusal": "I cannot identify them."}
+
+        handler.on_chain_start({"name": "Agent"}, {"messages": [("human", [prompt, image])]}, run_id=root_id)
+        handler.on_chain_end({"messages": [{"type": "ai", "content": [answer, refusal]}]}, run_id=root_id)
+        pandaprobe.flush()
+
+        trace = json.loads(route.calls.last.request.content)
+        assert trace["input"] == {"messages": [{"role": "user", "content": [{**prompt, "type": "text"}, image]}]}
+        assert trace["output"] == {
+            "messages": [{"role": "assistant", "content": [{**answer, "type": "text"}, refusal]}]
+        }
 
     @respx.mock
     def test_nested_chain_with_chat_model(self):
